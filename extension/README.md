@@ -17,6 +17,34 @@ projeto da extensão (Manifest V3).
   **Parar / Continuar**. Para nas telas e deixa o **Enviar Nota** para o usuário.
 - `popup.html` — popup simples (status + limpar dados pendentes).
 
+## Depois do "Enviar Nota": PDF e XML sozinhos (7.21)
+Tudo parte da **chave de acesso de 44 dígitos impressa no próprio PDF** que a
+SEFAZ baixa (`notaDoPDF` em `background.js`; o texto do PDF é Flate, aberto com
+`DecompressionStream`, sem biblioteca).
+
+1. O PDF baixa. A extensão lê a chave e confere o dígito verificador.
+2. O **número da nota** sai da chave (dígitos 26 a 34) — não é mais lido da tela.
+3. O arquivo já nasce como `AAAA.MM.DD.PRODUTO.NUMERO.pdf` (o download espera
+   até 6 s pela leitura; passando disso, vale o caminho antigo: nome provisório
+   e regravação).
+4. A nota é registrada no servidor (`processarNFA`) e entra na **fila do XML**
+   (`nfa_xml_fila` no `chrome.storage.local`).
+5. O painel busca o XML pela chave, sem ir à Consulta NFA: três tentativas logo
+   após o registro e de novo a cada vez que o painel abre (até 6 por nota).
+
+Casos de borda:
+- **PDF com texto e sem chave válida** não é a nota (a tela do formulário também
+  vira PDF): nada vai ao servidor; o painel oferece `🔢 Informar o nº da nota`.
+- **PDF que não deu para ler** (outro feitio): vale o número lido na tela.
+- **XML de outra nota** (chave diferente da pedida): recusado.
+- **`🧾 XMLs da consulta`** (lote): manda só a sessão; o servidor acha a pesagem
+  de cada nota pelo número, na aba `NFAs_Emitidas`.
+
+Botões do painel para a nota: `📎 Anexar arquivos da nota (PDF e XML)` — a saída
+manual única, lê o número de dentro dos arquivos — e `🧾 XMLs da consulta`.
+`↻ Tentar registrar de novo`, `🔢 Informar o nº da nota` e
+`🧾 Buscar XML pendente` só aparecem quando há o que resolver.
+
 ## Como o app conversa com a extensão
 1. App (`confirmarEmissaoNFA`) → `chrome.runtime.sendMessage(extId, {action:'INICIAR_NFA', dados})`.
 2. Extensão abre a SEFAZ e preenche os campos com `dados`.
