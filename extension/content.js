@@ -1,4 +1,4 @@
-// FAV NFA - Content Script v7.15 (numero da nota lido na tela, sem acento, nao recomeca sozinho)
+// FAV NFA - Content Script v7.21 (XML buscado sozinho pela chave lida do PDF; um botao so para anexar)
 if (window.__FAV_NFA_LOADED__) {
   console.log('[FAV NFA] content.js já carregado — ignorando segunda injeção');
 } else {
@@ -156,18 +156,17 @@ function _montarPainel() {
     '<button id="fav-btn-pular" style="flex:1;padding:7px;background:#e67e22;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:12px;font-weight:bold;">⏭️ Pular campo</button>' +
     '<button id="fav-btn-log" style="flex:1;padding:7px;background:#546e8f;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:12px;font-weight:bold;">📋 Copiar log</button>' +
     '</div>' +
+    /* Depois do "Enviar Nota" não há o que clicar: o PDF é registrado e o XML
+       é buscado sozinhos. Este botão é a saída única para quando algo falha —
+       aceita o PDF e o XML juntos e lê o número de dentro dos arquivos. */
     '<div style="margin-top:6px">' +
-    '<button id="fav-btn-registrar" style="width:100%;padding:8px;background:#0e7c66;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:12px;font-weight:bold;">📄 Registrar NFA emitida (anexar PDF)</button>' +
+    '<button id="fav-btn-anexar" style="width:100%;padding:8px;background:#0e7c66;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:12px;font-weight:bold;">📎 Anexar arquivos da nota (PDF e XML)</button>' +
     '</div>' +
     '<div style="margin-top:6px"><button id="fav-btn-retentar" style="display:none;width:100%;padding:8px;background:#e67e22;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:12px;font-weight:bold;">↻ Tentar registrar de novo</button></div>' +
     '<div style="margin-top:6px"><button id="fav-btn-numero" style="display:none;width:100%;padding:8px;background:#8e44ad;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:12px;font-weight:bold;">🔢 Informar o nº da nota</button></div>' +
-    '<div style="margin-top:6px;display:flex;gap:6px">' +
-    '<button id="fav-btn-xml" style="flex:1;padding:7px;background:#2c7a7b;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:12px;font-weight:bold;">🧾 XML da nota</button>' +
-    '<button id="fav-btn-xmls" style="flex:1;padding:7px;background:#4a5568;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:12px;font-weight:bold;">🧾 XMLs da consulta</button>' +
-    '</div>' +
-    '<div style="margin-top:6px"><button id="fav-btn-xml-mao" style="width:100%;padding:7px;background:#718096;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:12px;font-weight:bold;">🧾 Anexar XML (escolher arquivo)</button></div>' +
-    '<input type="file" id="fav-xml-input" accept="text/xml,application/xml,.xml" style="display:none">' +
-    '<input type="file" id="fav-pdf-input" accept="application/pdf,.pdf" style="display:none">';
+    '<div style="margin-top:6px"><button id="fav-btn-xmlpend" style="display:none;width:100%;padding:7px;background:#2c7a7b;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:12px;font-weight:bold;">🧾 Buscar XML pendente</button></div>' +
+    '<div style="margin-top:6px"><button id="fav-btn-xmls" style="width:100%;padding:7px;background:#4a5568;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:12px;font-weight:bold;">🧾 XMLs da consulta</button></div>' +
+    '<input type="file" id="fav-arq-input" multiple accept="application/pdf,.pdf,text/xml,application/xml,.xml" style="display:none">';
   document.body.appendChild(_overlay);
   const bp = _overlay.querySelector('#fav-btn-parar');
   if (bp) bp.onclick = () => {
@@ -226,7 +225,7 @@ function _montarPainel() {
       logFAV('Nova tentativa falhou: ' + ((r && r.erro) || 'sem resposta'));
       const m = _overlay.querySelector('#fav-status-msg');
       if (m) m.innerHTML = '❌ Ainda não consegui registrar: ' + ((r && r.erro) || 'sem resposta') +
-        '<div style="font-size:11px;margin-top:5px">Dá para anexar o PDF à mão no botão acima.</div>';
+        '<div style="font-size:11px;margin-top:5px">Dá para anexar o PDF à mão em <b>📎 Anexar arquivos da nota</b>.</div>';
     });
   };
   /* Saída de emergência: nem a tela nem o PDF deram o número da nota.
@@ -246,25 +245,14 @@ function _montarPainel() {
       logFAV('Não deu: ' + ((r && r.erro) || 'sem resposta'));
       const m = _overlay.querySelector('#fav-status-msg');
       if (m) m.innerHTML = '❌ ' + ((r && r.erro) || 'sem resposta do servidor') +
-        '<div style="font-size:11px;margin-top:5px">Dá para anexar o PDF certo no botão acima.</div>';
+        '<div style="font-size:11px;margin-top:5px">Dá para anexar o PDF certo em <b>📎 Anexar arquivos da nota</b>.</div>';
     });
   };
-  /* XML de UMA nota: a que acabou de ser registrada ou a que a pessoa digitar.
-     A chave vem da tabela da consulta ou da tela de detalhe. */
-  const bxml = _overlay.querySelector('#fav-btn-xml');
-  if (bxml) bxml.onclick = async () => {
-    let num = _ultimaNFAnum || _numeroNFAnaTela();
-    const lista = _notasNaConsulta();
-    if (!num && lista.length === 1) num = lista[0].numero;
-    if (!num) num = (prompt('Número da nota para baixar o XML:') || '').replace(/\D/g, '');
-    if (!num) return;
-    bxml.disabled = true; bxml.textContent = '🧾 Baixando...';
-    atualizarStatus('🧾 Baixando o XML da nota ' + num + '...', 'info');
-    const r = await baixarXMLdaNota(num);
-    bxml.disabled = false; bxml.textContent = '🧾 XML da nota';
-    if (!r.ok) atualizarStatus('❌ XML da nota ' + num + ': ' + (r.erro || 'não deu') +
-      '<div style="font-size:11px;margin-top:5px">Abra a <b>Consulta NFA</b>, pesquise a nota e tente de novo — a chave de acesso é lida da tabela.</div>', 'erro');
-  };
+  /* XML que ficou para trás (SEFAZ fora do ar na hora, nota que ainda não
+     tinha entrado na consulta). O robô já tenta sozinho; este botão só força
+     agora e aparece apenas quando há algo pendente. */
+  const bxp = _overlay.querySelector('#fav-btn-xmlpend');
+  if (bxp) bxp.onclick = () => { _rodarFilaXML('forcar'); };
   /* XMLs em lote: as notas da PÁGINA ATUAL da consulta. Uma de cada vez,
      porque o renomeador do Chrome trabalha com uma nota por vez — duas em
      paralelo trocariam os nomes entre si. */
@@ -276,6 +264,8 @@ function _montarPainel() {
       return;
     }
     if (!confirm('Baixar o XML de ' + lista.length + ' nota(s) desta página?\n\nUma de cada vez. Se houver mais páginas, vire a página e rode de novo.')) return;
+    if (_filaXMLrodando) { atualizarStatus('⏳ Já estou buscando um XML — espere terminar e clique de novo.', 'aviso'); return; }
+    _filaXMLrodando = true;   // o lote e a fila não podem pedir XML ao mesmo tempo
     bxmls.disabled = true;
     let ok = 0; const erros = [];
     for (let i = 0; i < lista.length; i++) {
@@ -286,57 +276,60 @@ function _montarPainel() {
       await wait(1500).catch(() => {});
     }
     bxmls.disabled = false; bxmls.textContent = '🧾 XMLs da consulta';
+    _filaXMLrodando = false; _atualizarXMLpend();
     atualizarStatus('<b>' + ok + ' de ' + lista.length + ' XML(s) arquivado(s)</b>' +
       (erros.length ? '<div style="font-size:11px;margin-top:5px">Faltaram: ' + erros.slice(0, 4).join(' · ') + '</div>' : ''),
       erros.length ? 'aviso' : 'ok');
   };
-  /* Saída de sempre: a pessoa pega o XML em Downloads e escolhe o arquivo.
-     Funciona mesmo quando a página muda e o caminho automático para. */
-  const bxmlm = _overlay.querySelector('#fav-btn-xml-mao');
-  const finpx = _overlay.querySelector('#fav-xml-input');
-  if (bxmlm && finpx) {
-    bxmlm.onclick = () => finpx.click();
-    finpx.onchange = async () => {
-      const f = finpx.files && finpx.files[0];
-      finpx.value = '';
-      if (!f) return;
-      let num = _ultimaNFAnum || _numeroNFAnaTela();
-      const lista = _notasNaConsulta();
-      if (!num && lista.length === 1) num = lista[0].numero;
-      num = (prompt('Número da nota deste XML:', num || '') || '').replace(/\D/g, '');
-      if (!num) return;
-      bxmlm.disabled = true; bxmlm.textContent = '🧾 Enviando...';
+  /* Saída única quando o automático não dá: escolher os arquivos em Downloads.
+     PDF e XML podem vir juntos. Nada de digitar número — o do PDF sai da chave
+     de acesso, o do XML sai do próprio arquivo (<nNF>). */
+  const banx = _overlay.querySelector('#fav-btn-anexar');
+  const finp = _overlay.querySelector('#fav-arq-input');
+  if (banx && finp) {
+    banx.onclick = () => finp.click();
+    finp.onchange = async () => {
+      const arqs = [...(finp.files || [])];
+      finp.value = '';
+      if (!arqs.length) return;
+      const ehPdf = f => /\.pdf$/i.test(f.name) || /pdf/i.test(f.type || '');
+      const ehXml = f => /\.xml$/i.test(f.name) || /xml/i.test(f.type || '');
+      const pdfs = arqs.filter(ehPdf), xmls = arqs.filter(f => !ehPdf(f) && ehXml(f));
+      if (!pdfs.length && !xmls.length) { atualizarStatus('⚠️ Escolha o PDF da nota, o XML, ou os dois.', 'aviso'); return; }
+      if (pdfs.length > 1) {
+        // cada PDF é registrado com o peso e o ticket da emissão aberta nesta aba
+        atualizarStatus('⚠️ Um PDF por vez.<div style="font-size:11px;margin-top:5px">O PDF é registrado com os dados da emissão aberta aqui. XML pode vir vários de uma vez.</div>', 'aviso');
+        return;
+      }
+      banx.disabled = true; banx.textContent = '📎 Enviando...';
       try {
-        const texto = await f.text();
-        const dados = await obterDadosNFA().catch(() => null);
-        const r = await new Promise((res) => {
-          try { chrome.runtime.sendMessage({ action: 'ANEXAR_XML', numero: num, texto: texto, dados: dados || null }, x => res(x || { ok: false, erro: 'sem resposta' })); }
-          catch (e) { res({ ok: false, erro: e.message }); }
-        });
-        if (!r.ok) atualizarStatus('❌ XML da nota ' + num + ': ' + (r.erro || 'não deu'), 'erro');
-        // o resultado bom chega pelo XML_RESULTADO
+        let okPdf = null;
+        if (pdfs.length) {
+          const b64 = await lerArquivoBase64(pdfs[0]);
+          okPdf = await registrarNFAcomPDF(b64, 'arquivo: ' + pdfs[0].name);
+        }
+        let okXml = 0; const erros = [];
+        for (let i = 0; i < xmls.length; i++) {
+          const r = await _anexarXMLarquivo(xmls[i]);
+          if (r.ok) okXml++; else erros.push(xmls[i].name + ': ' + (r.erro || 'não deu'));
+        }
+        if (xmls.length > 1 || erros.length) {
+          atualizarStatus('<b>' + okXml + ' de ' + xmls.length + ' XML(s) arquivado(s)</b>' +
+            (pdfs.length ? ' · PDF ' + (okPdf ? 'registrado' : 'NÃO registrado') : '') +
+            (erros.length ? '<div style="font-size:11px;margin-top:5px">' + erros.slice(0, 3).join('<br>') + '</div>' : ''),
+            erros.length || (pdfs.length && !okPdf) ? 'aviso' : 'ok');
+        }
+        // PDF registrado sem o XML junto: o robô vai buscar o XML sozinho
+        if (okPdf) _rodarFilaXML('recem');
       } catch (e) {
         atualizarStatus('❌ Não consegui ler o arquivo: ' + e.message, 'erro');
       } finally {
-        bxmlm.disabled = false; bxmlm.textContent = '🧾 Anexar XML (escolher arquivo)';
+        banx.disabled = false; banx.textContent = '📎 Anexar arquivos da nota (PDF e XML)';
+        _atualizarXMLpend();
       }
     };
   }
-  // Registrar a nota já emitida anexando o PDF que a SEFAZ baixou
-  const breg = _overlay.querySelector('#fav-btn-registrar');
-  const finp = _overlay.querySelector('#fav-pdf-input');
-  if (breg && finp) {
-    breg.onclick = () => finp.click();
-    finp.onchange = async () => {
-      const f = finp.files && finp.files[0];
-      finp.value = '';
-      if (!f) return;
-      try {
-        const b64 = await lerArquivoBase64(f);
-        await registrarNFAcomPDF(b64, 'arquivo: ' + f.name);
-      } catch (e) { atualizarStatus('❌ Não consegui ler o PDF: ' + e.message, 'erro'); }
-    };
-  }
+  _atualizarXMLpend();
   return _overlay;
 }
 function atualizarStatus(msg, tipo = 'info') {
@@ -354,6 +347,7 @@ function atualizarStatus(msg, tipo = 'info') {
   if (bret) bret.style.display = _registroPendente ? 'block' : 'none';
   const bnum = _overlay.querySelector('#fav-btn-numero');
   if (bnum) bnum.style.display = _registroPendente ? 'block' : 'none';
+  _pintarXMLpend();
 }
 function removerOverlay() { if (_overlay) { _overlay.remove(); _overlay = null; } }
 
@@ -478,6 +472,103 @@ function _esperarXML(numero, ms) {
 function _pararEsperaXML() {
   if (_aguardandoXML) _aguardandoXML.pronto({ ok: false, erro: 'cancelado' });
 }
+/* ─── XML SOZINHO ────────────────────────────────────────────────────────────
+   Nota registrada com a chave lida do PDF entra numa fila guardada pelo
+   background. Daqui o painel só puxa a fila: logo depois do registro (três
+   tentativas, porque a nota leva uns segundos para aparecer na consulta) e de
+   novo a cada vez que o painel abre, para o que tiver ficado para trás. */
+function _pedirBG(msg) {
+  return new Promise((res) => {
+    try { chrome.runtime.sendMessage(msg, (x) => { if (chrome.runtime.lastError) return res(null); res(x || null); }); }
+    catch (e) { res(null); }
+  });
+}
+const _dorme = (ms) => new Promise(r => setTimeout(r, ms));
+let _filaXMLrodando = false, _xmlSilencioso = false, _xmlPendN = 0;
+let _ultimaNFA = null;   // { numero, chave, arquivo, pasta_url, placa } — a nota registrada nesta tela
+function _pintarXMLpend() {
+  const b = _overlay && _overlay.querySelector('#fav-btn-xmlpend');
+  if (!b) return;
+  b.style.display = _xmlPendN > 0 ? 'block' : 'none';
+  b.disabled = _filaXMLrodando;
+  b.textContent = _filaXMLrodando ? '🧾 Buscando XML...' : '🧾 Buscar XML pendente (' + _xmlPendN + ')';
+}
+async function _atualizarXMLpend() {
+  const r = await _pedirBG({ action: 'XML_PENDENTES' });
+  const fila = (r && r.fila) || [];
+  _xmlPendN = fila.length;
+  _pintarXMLpend();
+  return fila;
+}
+/* O resumo da nota recém-registrada: uma mensagem só, que vai trocando a
+   linha do XML conforme ele anda. */
+function _statusNota(xml, erro) {
+  const u = _ultimaNFA;
+  if (!u) return;
+  let lx;
+  if (xml === 'ok') lx = '✅ XML arquivado na mesma pasta';
+  else if (xml === 'buscando') lx = '⏳ Buscando o XML na SEFAZ...';
+  else if (xml === 'pendente') lx = '⚠️ O XML ainda não veio' + (erro ? ' (' + erro + ')' : '') +
+    '. Tento de novo sozinho; <b>🧾 Buscar XML pendente</b> força agora.';
+  else lx = u.chave ? '⏳ XML na fila...' : '⚠️ Este PDF não trouxe a chave de acesso: para o XML, use <b>🧾 XMLs da consulta</b> ou anexe o arquivo.';
+  atualizarStatus('<b>✅ Nota registrada!</b> NFA nº ' + (u.numero || '—') +
+    '<div style="font-size:11px;margin-top:5px">✅ PDF na pasta da placa ' + (u.placa || '') + ', junto das fotos e do ticket' +
+    (u.pasta_url ? ' · <a href="' + u.pasta_url + '" target="_blank" style="color:#cfe9ff">abrir pasta</a>' : '') +
+    (u.arquivo ? '<br>💾 No computador: <b>Downloads/' + u.arquivo + '</b>' : '') +
+    '<br>' + lx +
+    '<br>No app, use <b>📤 Enviar NFA + Ticket</b> para mandar por e-mail/WhatsApp.</div>',
+    xml === 'pendente' || (!xml && !u.chave) ? 'aviso' : 'ok');
+}
+// modo: 'recem' (acabou de registrar) · 'abrir' (painel abriu) · 'forcar' (botão)
+async function _rodarFilaXML(modo) {
+  if (_filaXMLrodando) return;
+  _filaXMLrodando = true;
+  _xmlSilencioso = (modo === 'abrir');
+  try {
+    let esperas = modo === 'recem' ? [2500, 20000, 45000] : [modo === 'abrir' ? 4000 : 0];
+    for (let rod = 0; rod < esperas.length; rod++) {
+      await _dorme(esperas[rod]);
+      let fila = await _atualizarXMLpend();
+      const agora = Date.now();
+      const fresco = (x) => agora - (x.ts || 0) < 180000;
+      if (modo === 'recem') fila = fila.filter(x => (x.tentativas || 0) < 6);
+      if (modo === 'abrir') {
+        // não insistir a cada troca de tela: seis tentativas no total e dois
+        // minutos entre uma e outra; nota de agora há pouco ganha as três rodadas
+        fila = fila.filter(x => (x.tentativas || 0) < 6 && (fresco(x) || agora - (x.ultima || 0) > 120000));
+        if (rod === 0 && fila.some(fresco)) esperas = [4000, 20000, 45000];
+      }
+      if (!fila.length) break;
+      let ocupado = false;
+      for (const it of fila) {
+        const minha = _ultimaNFA && _ultimaNFA.numero === it.numero;
+        if (minha) _statusNota('buscando');
+        const r = await baixarXMLdaNota(it.numero, it.chave);
+        if (r && r.ocupado) { ocupado = true; break; }
+        if (!r.ok && minha) _statusNota('pendente', r.erro);
+        await _dorme(1500);
+      }
+      if (ocupado && modo === 'forcar') atualizarStatus('⏳ Já há um XML sendo baixado — espere terminar.', 'aviso');
+    }
+  } finally {
+    _filaXMLrodando = false; _xmlSilencioso = false;
+    _atualizarXMLpend();
+  }
+}
+// XML escolhido à mão: o número é o que o próprio arquivo declara
+async function _anexarXMLarquivo(f) {
+  let texto = '';
+  try { texto = await f.text(); } catch (e) { return { ok: false, erro: 'não consegui ler o arquivo' }; }
+  const m = /<nNF>\s*(\d+)\s*<\/nNF>/i.exec(texto);
+  if (!m) return { ok: false, erro: 'não é um XML de NF-e (sem o número da nota dentro)' };
+  const num = String(parseInt(m[1], 10));
+  logFAV('XML anexado à mão: nota ' + num + ' (' + f.name + ')');
+  const dados = await obterDadosNFA().catch(() => null);
+  const espera = _esperarXML(num, 60000);            // armado antes de pedir
+  const r = await _pedirBG({ action: 'ANEXAR_XML', numero: num, texto: texto, dados: dados || null });
+  if (!r || !r.ok) { _pararEsperaXML(); return { ok: false, erro: (r && r.erro) || 'o robô não respondeu' }; }
+  return await espera;
+}
 async function baixarXMLdaNota(numero, chave) {
   const num = String(numero || '').replace(/\D/g, '');
   if (!num) return { ok: false, erro: 'sem o número da nota' };
@@ -505,7 +596,7 @@ async function baixarXMLdaNota(numero, chave) {
     } catch (e) { res({ ok: false, erro: e.message }); }
   });
   logFAV('XML ' + num + ': robô respondeu ' + JSON.stringify(r));
-  if (!r.ok) { _pararEsperaXML(); return r; }
+  if (!r.ok) { _pararEsperaXML(); return r; }   // inclui "ocupado": há outro XML em curso
   const fim = await espera;
   logFAV('XML ' + num + ': ' + (fim.ok ? 'arquivado' : 'não arquivado — ' + (fim.erro || '')));
   return fim;
@@ -518,19 +609,31 @@ async function registrarNFAcomPDF(pdf_base64, origem) {
   atualizarStatus('📤 Registrando a nota — Drive, planilha e envio ao destinatário...', 'info');
   const resp = await new Promise(r => {
     const numeroTela = _numeroNFAnaTela();
-    if (numeroTela) logFAV('Número da nota lido na tela: ' + numeroTela);
-    else logFAV('Número da nota não encontrado na tela — o servidor vai tentar pelo PDF');
+    // só reserva: o número de verdade sai da chave de acesso, lida do PDF
+    if (numeroTela) logFAV('Número da nota na tela (reserva): ' + numeroTela);
     try { chrome.runtime.sendMessage({ action: 'PROCESSAR_PDF_NFA', pdf_base64: pdf_base64, dados_nfa: dados, numero_nfa: numeroTela }, x => r(x || null)); }
     catch (e) { r({ erro: e.message }); }
   });
   if (resp && resp.ok) {
-    logFAV('NFA registrada: nº ' + (resp.numero_nfa || '?'));
-    atualizarStatus('<b>✅ Nota registrada!</b> NFA nº ' + (resp.numero_nfa || '—') +
-      '<div style="font-size:11px;margin-top:5px">Já aparece no app como emitida.</div>', 'ok');
+    logFAV('NFA registrada: nº ' + (resp.numero_nfa || '?') + (resp.chave ? ' · chave lida do PDF' : ' · PDF sem chave'));
+    _registroPendente = false;
+    _ultimaNFAnum = String(resp.numero_nfa || '').replace(/\D/g, '');
+    _ultimaNFA = { numero: _ultimaNFAnum, chave: resp.chave || '', arquivo: '', pasta_url: resp.pasta_url || '', placa: dados.placa || '' };
+    definirEtapa('registrar');
+    _statusNota();
     return true;
   }
   const err = (resp && (resp.erro || resp.error)) || 'sem resposta do servidor';
   logFAV('Falha ao registrar: ' + err);
+  if (resp && resp.sem_chave) {
+    // Nada foi gravado: PDF com texto e sem chave de acesso não é a DANFE
+    _registroPendente = true;
+    atualizarStatus('<b>⚠️ Não registrei: este PDF não é a nota</b>' +
+      '<div style="font-size:11px;margin-top:5px">Ele não tem chave de acesso — costuma ser a tela do formulário da SEFAZ salva em PDF. ' +
+      'Escolha o arquivo certo em <b>📎 Anexar arquivos da nota</b>.</div>' +
+      '<div style="font-size:11px;margin-top:6px">Se você conferiu e ele é mesmo a nota, clique em <b>🔢 Informar o nº da nota</b>.</div>', 'erro');
+    return false;
+  }
   if (resp && resp.sem_numero) {
     // Nada foi gravado. O envio ficou guardado: basta o número.
     _registroPendente = true;
@@ -540,7 +643,7 @@ async function registrarNFAcomPDF(pdf_base64, origem) {
     return false;
   }
   atualizarStatus('❌ Não consegui registrar a nota: ' + err +
-    '<div style="font-size:11px;margin-top:5px">Use "📄 Registrar NFA emitida" e anexe o PDF baixado.</div>', 'erro');
+    '<div style="font-size:11px;margin-top:5px">Use <b>📎 Anexar arquivos da nota</b> e escolha o PDF baixado.</div>', 'erro');
   return false;
 }
 // Procura o PDF da nota na própria página (link, iframe, embed) e baixa usando a
@@ -587,30 +690,40 @@ if (!window.__FAV_NFA_MSG__) {
     }
     if (msg.action === 'XML_ANDAMENTO') {
       logFAV('XML ' + (msg.numero || '') + ': ' + (msg.passo || ''));
-      atualizarStatus('🧾 Nota ' + (msg.numero || '') + ' — ' + (msg.passo || '') + '...', 'info');
+      /* Busca de fundo (painel acabou de abrir, robô preenchendo outra nota)
+         não toma a tela; a da nota recém-registrada já tem o seu resumo. */
+      const minha = _ultimaNFA && _ultimaNFA.numero === String(msg.numero || '');
+      if (!_xmlSilencioso && !minha)
+        atualizarStatus('🧾 Nota ' + (msg.numero || '') + ' — ' + (msg.passo || '') + '...', 'info');
       return true;
     }
     if (msg.action === 'XML_RESULTADO') {
       const num = String(msg.numero || '');
       if (_aguardandoXML && (!_aguardandoXML.numero || _aguardandoXML.numero === num))
         _aguardandoXML.pronto({ ok: !!msg.ok, erro: msg.erro || '' });
+      const minha = _ultimaNFA && _ultimaNFA.numero === num;
       if (msg.ok) {
         logFAV('XML da nota ' + num + ' arquivado' + (msg.arquivo ? ' · ' + msg.arquivo : ''));
-        atualizarStatus('<b>🧾 XML arquivado!</b> Nota ' + num +
-          '<div style="font-size:11px;margin-top:5px">Na mesma pasta do PDF, no Drive e no computador.</div>', 'ok');
+        if (minha) _statusNota('ok');
+        else if (!_xmlSilencioso) atualizarStatus('<b>🧾 XML arquivado!</b> Nota ' + num +
+          '<div style="font-size:11px;margin-top:5px">Na mesma pasta do PDF, no Drive.</div>', 'ok');
       } else {
         logFAV('XML da nota ' + num + ' não arquivado: ' + (msg.erro || ''));
+        if (minha && !_filaXMLrodando) _statusNota('pendente', msg.erro);
       }
+      _atualizarXMLpend();
       return true;
     }
     if (msg.action === 'NFA_SEM_NUMERO') {
       _registroPendente = true;
-      logFAV('Registro recusado: sem número da nota. ' + (msg.erro || ''));
+      logFAV('Registro recusado: ' + (msg.sem_chave ? 'o PDF baixado não tem chave de acesso. ' : 'sem número da nota. ') + (msg.erro || ''));
       atualizarStatus('<b>⚠️ Não registrei a nota ainda</b>' +
-        '<div style="font-size:11px;margin-top:5px">Não achei o número — nem na tela nem dentro do PDF que foi baixado. ' +
-        'Às vezes o que a SEFAZ baixa é a tela do formulário, não a nota.</div>' +
-        '<div style="font-size:11px;margin-top:6px">Confira o PDF em Downloads. Se for a nota, clique em <b>🔢 Informar o nº da nota</b>. ' +
-        'Se não for, use <b>📄 Registrar NFA emitida</b> e escolha o arquivo certo.</div>', 'erro');
+        '<div style="font-size:11px;margin-top:5px">' +
+        (msg.sem_chave
+          ? 'O PDF que a SEFAZ baixou não tem chave de acesso: não é a nota, é a tela do formulário salva em PDF.'
+          : 'Não achei o número — nem dentro do PDF que foi baixado nem na tela.') + '</div>' +
+        '<div style="font-size:11px;margin-top:6px">Confira o PDF em Downloads. Se não for a nota, use <b>📎 Anexar arquivos da nota</b> e escolha o arquivo certo. ' +
+        'Se for, clique em <b>🔢 Informar o nº da nota</b>.</div>', 'erro');
       return true;
     }
     if (msg.action === 'NFA_REGISTRADA') {
@@ -618,13 +731,13 @@ if (!window.__FAV_NFA_MSG__) {
       // guardado para o botão do XML não precisar perguntar o número
       if (msg.numero_nfa) _ultimaNFAnum = String(msg.numero_nfa).replace(/\D/g, '');
       definirEtapa('registrar');
-      logFAV('NFA registrada automaticamente do PDF baixado: nº ' + (msg.numero_nfa || '?'));
-      atualizarStatus('<b>✅ Nota registrada!</b> NFA nº ' + (msg.numero_nfa || '—') +
-        '<div style="font-size:11px;margin-top:5px">Arquivada na pasta da placa ' + (msg.placa || '') +
-        ', junto das fotos e do ticket.' +
-        (msg.arquivo ? '<br>No computador: <b>Downloads/' + msg.arquivo + '</b>' : ' Removida da pasta Downloads.') +
-        (msg.pasta_url ? ' <a href="' + msg.pasta_url + '" target="_blank" style="color:#cfe9ff">abrir pasta</a>' : '') +
-        '<br>No app, use <b>📤 Enviar NFA + Ticket</b> para mandar por e-mail/WhatsApp.</div>', 'ok');
+      logFAV('NFA registrada automaticamente do PDF baixado: nº ' + (msg.numero_nfa || '?') +
+        (msg.chave ? ' · chave lida do PDF' : ' · sem chave'));
+      _ultimaNFA = { numero: _ultimaNFAnum, chave: msg.chave || '', arquivo: msg.arquivo || '',
+        pasta_url: msg.pasta_url || '', placa: msg.placa || '' };
+      _statusNota();
+      // com a chave em mãos, o XML é buscado já — sem ir à Consulta NFA
+      if (msg.chave) _rodarFilaXML('recem');
     }
     if (msg.action === 'NFA_FALHOU') {
       logFAV('Registro automático falhou: ' + (msg.erro || '?'));
@@ -633,7 +746,7 @@ if (!window.__FAV_NFA_MSG__) {
         '<div style="font-size:11px;margin-top:5px">' +
         (msg.pendente
           ? 'A nota <b>já foi emitida</b> e o PDF está guardado aqui: toque em <b>"↻ Tentar registrar de novo"</b>.'
-          : 'Clique em <b>"📄 Registrar NFA emitida"</b> e anexe o PDF baixado.') +
+          : 'Clique em <b>"📎 Anexar arquivos da nota"</b> e escolha o PDF baixado.') +
         '</div>', 'aviso');
     }
   });
@@ -643,14 +756,14 @@ async function etapa_Registrar(dados) {
   const txt = document.body.innerText || '';
   const pareceEmitida = /sucesso|emitida|autoriza|protocolo|n[uú]mero da nota/i.test(txt);
   const b64 = await procurarPDFnaPagina();
-  if (b64) { definirEtapa('registrar'); await registrarNFAcomPDF(b64, 'PDF da página'); return; }
+  if (b64) { definirEtapa('registrar'); if (await registrarNFAcomPDF(b64, 'PDF da página')) _rodarFilaXML('recem'); return; }
   if (pareceEmitida) {
     definirEtapa('registrar');
-    atualizarStatus('📄 <b>Nota emitida!</b> Clique em <b>"Registrar NFA emitida"</b> e escolha o PDF que a SEFAZ baixou — ele vai para o Drive, para a planilha e para o destinatário.', 'aviso');
+    atualizarStatus('📄 <b>Nota emitida!</b> Se o registro não vier sozinho em alguns segundos, clique em <b>"📎 Anexar arquivos da nota"</b> e escolha o PDF que a SEFAZ baixou.', 'aviso');
     return;
   }
   atualizarStatus('⏳ Aguardando próxima tela do SEFAZ...' +
-    '<div style="font-size:11px;margin-top:5px">Se a nota já saiu, use "📄 Registrar NFA emitida".</div>', 'aviso');
+    '<div style="font-size:11px;margin-top:5px">Se a nota já saiu, use "📎 Anexar arquivos da nota".</div>', 'aviso');
 }
 
 // ─── HELPERS ──────────────────────────────────────────────────────────────────
@@ -1458,6 +1571,7 @@ async function executarUnico(dados) {
   let dados = (typeof window !== 'undefined' && window.__FAV_NFA_DADOS__) ? window.__FAV_NFA_DADOS__ : null;
   if (!dados) { try { dados = await new Promise((resolve) => { chrome.runtime.sendMessage({ action: 'GET_NFA_PENDENTE' }, (r) => resolve(r || null)); }); } catch (e) { dados = null; } }
   if (!dados) { atualizarStatus('⚠️ Nenhuma NFA pendente. Emita pelo app FAV.', 'aviso'); setTimeout(removerOverlay, 6000); return; }
+  _rodarFilaXML('abrir');   // XML que ficou para trás: retoma em segundo plano, sem tomar a tela
   await executarUnico(dados);
 })();
 

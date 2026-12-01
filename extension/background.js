@@ -1,4 +1,4 @@
-// FAV NFA - Background Service Worker v7.20 (registro de nota e XML autenticados com a sessao do app)
+// FAV NFA - Background Service Worker v7.21 (chave de acesso lida do proprio PDF: numero, nome final e XML automaticos)
 const GAS_URL = 'https://script.google.com/macros/s/AKfycbwphW8C1gHcsb1YKPAGmqGib0bJnecr7ItfEFDuvP-eGw2TJzMbhgnngriG9Bjx_uB7/exec';
 
 function tratarMensagem(msg, sendResponse) {
@@ -31,18 +31,38 @@ function tratarMensagem(msg, sendResponse) {
     chrome.storage.local.get('nfa_pendente', (data) => sendResponse(data.nfa_pendente || null));
     return true;
   }
+  // PDF escolhido à mão no painel: passa pela mesma leitura da chave do automático
   if (msg.action === 'PROCESSAR_PDF_NFA') {
-    processarPDF(msg).then(sendResponse).catch(e => sendResponse({ erro: e.message }));
+    if (_registrandoAgora) { sendResponse({ ok: false, erro: 'já tem um registro em andamento — espere terminar' }); return true; }
+    _registrandoAgora = true;
+    registrarNota(msg.pdf_base64, msg.dados_nfa, msg.numero_nfa || '')
+      .then(sendResponse).catch(e => sendResponse({ erro: e.message }))
+      .finally(() => { _registrandoAgora = false; });
+    return true;
+  }
+  // Notas registradas cujo XML ainda não foi arquivado (o painel busca sozinho)
+  if (msg.action === 'XML_PENDENTES') {
+    lerFilaXML().then(f => sendResponse({ ok: true, fila: f.map(x => ({
+      numero: x.numero, chave: x.chave, ts: x.ts || 0, tentativas: x.tentativas || 0,
+      ultima: x.ultima || 0, erro: x.erro || '' })) })).catch(() => sendResponse({ ok: true, fila: [] }));
     return true;
   }
   // XML escolhido à mão pela pessoa (saída quando o automático não dá)
   if (msg.action === 'ANEXAR_XML') {
-    chrome.storage.local.get('nfa_pendente', (d) => {
-      mandarXMLaoDrive(String(msg.numero || '').replace(/\D/g, ''), '',
-        { dados: msg.dados || d.nfa_pendente || {} }, msg.texto)
-        .then(() => sendResponse({ ok: true }))
-        .catch(e => sendResponse({ ok: false, erro: e.message }));
-    });
+    (async () => {
+      // o número vem do próprio arquivo (<nNF>); o digitado é só reserva
+      const x = dadosDoXML(msg.texto);
+      const numero = x.numero || String(msg.numero || '').replace(/\D/g, '');
+      if (!numero) { sendResponse({ ok: false, erro: 'o arquivo não traz o número da nota — não parece um XML de NF-e' }); return; }
+      const d = await chrome.storage.local.get('nfa_pendente');
+      const naFila = (await lerFilaXML()).find(i => i.numero === numero);
+      /* Só os dados da PRÓPRIA nota dizem em que pasta ela vai. Para qualquer
+         outra, vai só a sessão e o servidor acha a pesagem pelo número. */
+      const pend = naFila ? { dados: naFila.dados, daNota: true }
+                          : { dados: msg.dados || d.nfa_pendente || {}, daNota: false };
+      await mandarXMLaoDrive(numero, x.chave || '', pend, msg.texto);
+      sendResponse({ ok: true, numero: numero });
+    })().catch(e => sendResponse({ ok: false, erro: e.message }));
     return true;
   }
   // XML da nota: abre a consulta pela chave, clica em "Baixar XML" e arquiva
@@ -74,7 +94,7 @@ function tratarMensagem(msg, sendResponse) {
     return true;
   }
   if (msg.action === 'PING') {
-    sendResponse({ ok: true, ext: 'FAV-NFA', version: '7.8' });
+    sendResponse({ ok: true, ext: 'FAV-NFA', version: '7.21' });
     return true;
   }
   return false;
@@ -190,10 +210,11 @@ function ehPDF(item) {
    escolhida no popup. Duas limitações do Chrome mandam no desenho:
    1) a extensão só grava DENTRO de Downloads — "pasta" é uma subpasta de lá,
       nada de C:\... ou de uma pasta do Drive;
-   2) o nome é decidido no instante do download, e aí o NÚMERO DA NOTA ainda
-      não existe: ele só aparece depois que o servidor lê o PDF. Por isso o
-      arquivo nasce com um nome provisório e é regravado com o nome final
-      assim que o número chega (o provisório é apagado). */
+   2) o nome é decidido no instante do download. O número da nota está DENTRO
+      do PDF (na chave de acesso), então o download fica alguns segundos
+      esperando a leitura e o arquivo já nasce com o nome final. Se a leitura
+      não vier a tempo, nasce com um nome provisório e é regravado depois —
+      o caminho antigo, que continua como reserva. */
 const CFG_PADRAO = { cfg_pasta_nfa: 'NFA', cfg_manter_local: true };
 async function lerCfg() {
   const d = await chrome.storage.local.get(Object.keys(CFG_PADRAO));
@@ -231,7 +252,136 @@ function nomeLocalNFA(dados) {
   // provisório: ainda não se sabe o número da nota
   return [_dataArquivo(dados), _produtoArquivo(dados), 'AGUARDANDO-NUMERO'].join('.') + '.pdf';
 }
-// Renomeia o arquivo na pasta Downloads enquanto há uma NFA em andamento
+/* ═══════════════════════════════════════════════════════════════════════════
+   A CHAVE DE ACESSO, LIDA DO PRÓPRIO PDF
+   A DANFE que a SEFAZ baixa traz impressa a chave de 44 dígitos. Ela resolve
+   de uma vez o que antes dependia de três buscas frágeis:
+   - o NÚMERO da nota está dentro dela (dígitos 26 a 34), e o último dígito é
+     verificador — leitura errada não passa;
+   - PDF sem chave válida não é a nota (a tela do formulário também vira PDF
+     e já foi parar no Drive como se fosse);
+   - com a chave o XML sai direto da consulta, sem procurar a nota em tela
+     nenhuma.
+   O texto do PDF vem comprimido (Flate); DecompressionStream abre sem
+   biblioteca. Conferido numa nota real: iText/JasperReports, fonte Type1.
+   ═══════════════════════════════════════════════════════════════════════════ */
+function chaveValida(c) {
+  c = String(c || '');
+  if (!/^\d{44}$/.test(c)) return false;
+  if (c.slice(20, 22) !== '55') return false;                 // NFA é NF-e modelo 55
+  const mes = +c.slice(4, 6);
+  if (mes < 1 || mes > 12) return false;
+  let soma = 0, peso = 2;
+  for (let i = 42; i >= 0; i--) { soma += (+c[i]) * peso; peso = peso === 9 ? 2 : peso + 1; }
+  let dv = 11 - (soma % 11);
+  if (dv >= 10) dv = 0;
+  return dv === +c[43];
+}
+function numeroDaChave(c) { return String(parseInt(String(c).slice(25, 34), 10)); }
+function _bytesDeB64(b64) {
+  const bin = atob(String(b64 || ''));
+  const u = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  return u;
+}
+function _latin1(u) {
+  let s = '';
+  for (let i = 0; i < u.length; i += 8192) s += String.fromCharCode.apply(null, u.subarray(i, i + 8192));
+  return s;
+}
+async function _inflar(u) {
+  const ds = new DecompressionStream('deflate');
+  const w = ds.writable.getWriter();
+  w.write(u).catch(() => {}); w.close().catch(() => {});
+  /* Depois do fim dos dados ainda vem a quebra de linha que antecede o
+     "endstream"; o descompressor reclama desse resto. Fica-se com o que já
+     saiu — o conteúdo está inteiro. */
+  const r = ds.readable.getReader(), partes = [];
+  let n = 0;
+  try { for (;;) { const { done, value } = await r.read(); if (done) break; partes.push(value); n += value.length; } }
+  catch (e) { if (!n) throw e; }
+  const o = new Uint8Array(n);
+  let k = 0;
+  for (const p of partes) { o.set(p, k); k += p.length; }
+  return o;
+}
+// Os pedaços de texto de uma página, na ordem em que foram escritos
+function _textosDoConteudo(txt) {
+  return (txt.match(/\((?:\\.|[^\\)])*\)/g) || []).map(x => x.slice(1, -1));
+}
+function _chaveNosTextos(pedacos) {
+  // 1) como a DANFE imprime: onze grupos de 4 (ou os 44 seguidos)
+  const junto = pedacos.join('\n');
+  const re = /(?:\d{4}[ \n]){10}\d{4}|\d{44}/g;
+  let m;
+  while ((m = re.exec(junto))) { const c = m[0].replace(/\D/g, ''); if (chaveValida(c)) return c; }
+  // 2) dígitos picados de outro jeito: junta pedaços vizinhos só de números e
+  //    procura uma janela de 44 que feche o dígito verificador
+  let corrida = '';
+  const tentar = () => {
+    for (let i = 0; i + 44 <= corrida.length; i++) { const c = corrida.substr(i, 44); if (chaveValida(c)) return c; }
+    return '';
+  };
+  for (const p of pedacos) {
+    const t = p.replace(/\s/g, '');
+    if (t && /^\d+$/.test(t)) { corrida += t; continue; }
+    if (!t) continue;
+    const a = tentar(); if (a) return a;
+    corrida = '';
+  }
+  return tentar();
+}
+/* Devolve { chave, numero, legivel }.
+   legivel=true e chave vazia: o PDF tem texto e não tem chave — não é a nota.
+   legivel=false: não deu para ler texto nenhum (PDF de outro feitio); aí vale
+   o caminho antigo, do número lido na tela. */
+async function notaDoPDF(b64) {
+  const d = _bytesDeB64(b64);
+  const bin = _latin1(d);
+  if (bin.slice(0, 5) !== '%PDF-') return { chave: '', numero: '', legivel: false };
+  const pedacos = [];
+  let pos = 0;
+  for (;;) {
+    const i = bin.indexOf('stream', pos);
+    if (i < 0) break;
+    let ini = i + 6;
+    if (bin[ini] === '\r') ini++;
+    if (bin[ini] === '\n') ini++;
+    const fim = bin.indexOf('endstream', ini);
+    if (fim < 0) break;
+    pos = fim + 9;
+    let txt = '';
+    try { txt = _latin1(await _inflar(d.subarray(ini, fim))); }
+    catch (e) { txt = bin.slice(ini, fim); }          // conteúdo sem compressão
+    if (txt.indexOf('BT') < 0) continue;              // não é texto de página
+    const ps = _textosDoConteudo(txt);
+    for (let k = 0; k < ps.length; k++) pedacos.push(ps[k]);
+  }
+  const chave = _chaveNosTextos(pedacos);
+  return { chave: chave, numero: chave ? numeroDaChave(chave) : '',
+           legivel: pedacos.join('').replace(/\s/g, '').length >= 40 };
+}
+/* Uma leitura por download, repartida entre quem dá o nome ao arquivo e quem
+   registra a nota. Sem isso seriam dois pedidos do mesmo PDF à SEFAZ. */
+const _leituras = new Map();
+function lerNotaDoDownload(item) {
+  if (_leituras.has(item.id)) return _leituras.get(item.id);
+  const p = (async () => {
+    const b64 = await lerPDFbase64(item.url);
+    if (!b64) return null;
+    let nota = { chave: '', numero: '', legivel: false };
+    try { nota = await notaDoPDF(b64); } catch (e) { console.log('[FAV BG] leitura da chave falhou:', e); }
+    return { b64: b64, chave: nota.chave, numero: nota.numero, legivel: nota.legivel };
+  })();
+  _leituras.set(item.id, p);
+  setTimeout(() => _leituras.delete(item.id), 5 * 60000);
+  return p;
+}
+function _comPrazo(promessa, ms) {
+  return Promise.race([promessa, new Promise(r => setTimeout(() => r(null), ms))]);
+}
+
+// Dá o nome ao arquivo na pasta Downloads enquanto há uma NFA em andamento
 chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
   /* O XML vem ANTES da regra dos data: abaixo de propósito: a página da nota
      monta o XML no próprio navegador e baixa por um data:, sem pedir nada ao
@@ -240,15 +390,21 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
   // O PDF final é gravado por nós com o nome já pronto (vem de um data:);
   // mexer nele aqui desfaria o trabalho.
   if (/^data:/i.test(String(item.url || ''))) { suggest(); return; }
-  chrome.storage.local.get(['nfa_pendente', 'cfg_pasta_nfa'], (d) => {
-    if (d.nfa_pendente && ehPDF(item)) {
-      const pasta = _pastaLimpa(d.cfg_pasta_nfa != null ? d.cfg_pasta_nfa : CFG_PADRAO.cfg_pasta_nfa);
-      const nome = nomeLocalNFA(d.nfa_pendente);
-      // overwrite: o provisório é sempre o mesmo arquivo da emissão em
-      // andamento. Com uniquify virava "AGUARDANDO-NUMERO (6).pdf", e aí dava
-      // para anexar à mão o PDF errado de uma emissão antiga.
-      suggest({ filename: (pasta ? pasta + '/' : '') + nome, conflictAction: 'overwrite' });
-    } else suggest();
+  chrome.storage.local.get(['nfa_pendente', 'cfg_pasta_nfa'], async (d) => {
+    if (!(d.nfa_pendente && ehPDF(item))) { suggest(); return; }
+    const pasta = _pastaLimpa(d.cfg_pasta_nfa != null ? d.cfg_pasta_nfa : CFG_PADRAO.cfg_pasta_nfa);
+    let nome = nomeLocalNFA(d.nfa_pendente);
+    /* O download espera aqui até 6 segundos pela leitura da chave. Chegando,
+       o arquivo nasce com o nome final e não há mais o que regravar. */
+    try {
+      const nota = await _comPrazo(lerNotaDoDownload(item), 6000);
+      if (nota && nota.numero) nome = nomeFinalNFA(d.nfa_pendente, nota.numero);
+    } catch (e) {}
+    // overwrite: é sempre o mesmo arquivo da mesma nota. Com uniquify virava
+    // "AGUARDANDO-NUMERO (6).pdf", e aí dava para anexar à mão o PDF errado
+    // de uma emissão antiga.
+    try { suggest({ filename: (pasta ? pasta + '/' : '') + nome, conflictAction: 'overwrite' }); }
+    catch (e) { console.log('[FAV BG] o Chrome não aceitou o nome sugerido:', e); }
   });
   return true; // resposta assíncrona
 });
@@ -264,6 +420,56 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
    ═══════════════════════════════════════════════════════════════════════════ */
 const _XML_PEND = 'nfa_xml_pendente';   // { numero, chave, dados, ts }
 const URL_CONSULTA_XML = 'https://nfeweb.sefaz.go.gov.br/nfeweb/sites/nfe/consulta-completa-interna?chaveAcesso=';
+
+/* ── Fila do XML ───────────────────────────────────────────────────────────
+   Nota registrada com chave entra aqui; XML arquivado sai. É o que deixa a
+   busca do XML ser automática sem depender de a SEFAZ estar no ar na hora:
+   o que ficou para trás é retomado na próxima vez que o painel abrir. Cada
+   item guarda só o que o servidor precisa para achar a pasta da pesagem. */
+const _XML_FILA = 'nfa_xml_fila';
+function _dadosMinimos(d) {
+  d = d || {};
+  return {
+    sessao: d.sessao || d.token || '', ticket_id: d.ticket_id || '', contrato_id: d.contrato_id || '',
+    data_transporte: d.data_transporte || '', placa: d.placa || '',
+    produtos: (d.produtos || []).slice(0, 1).map(p => ({ grupo: p.grupo || '', produto: p.produto || '' }))
+  };
+}
+async function lerFilaXML() {
+  const d = await chrome.storage.local.get(_XML_FILA);
+  return Array.isArray(d[_XML_FILA]) ? d[_XML_FILA] : [];
+}
+async function enfileirarXML(numero, chave, dados) {
+  numero = String(numero || '').replace(/\D/g, '');
+  if (!numero || !chaveValida(chave)) return false;
+  const fila = (await lerFilaXML()).filter(x => x.numero !== numero);
+  fila.push({ numero: numero, chave: chave, dados: _dadosMinimos(dados), ts: Date.now(), tentativas: 0, ultima: 0, erro: '' });
+  while (fila.length > 40) fila.shift();
+  await chrome.storage.local.set({ [_XML_FILA]: fila });
+  return true;
+}
+/* Fecha uma tentativa de XML: acerta a fila e avisa o painel. Todo fim de
+   caminho passa por aqui, para a fila nunca ficar dizendo uma coisa e a tela
+   outra. */
+async function fimXML(numero, ok, extra) {
+  try { await chrome.storage.local.remove(_XML_PEND); } catch (e) {}
+  try {
+    let fila = await lerFilaXML();
+    if (ok) fila = fila.filter(x => x.numero !== String(numero));
+    else fila.forEach(x => { if (x.numero === String(numero)) {
+      x.tentativas = (x.tentativas || 0) + 1; x.ultima = Date.now(); x.erro = String((extra && extra.erro) || '').slice(0, 160);
+    } });
+    await chrome.storage.local.set({ [_XML_FILA]: fila });
+  } catch (e) {}
+  avisarAbasSefaz(Object.assign({ action: 'XML_RESULTADO', ok: !!ok, numero: String(numero) }, extra || {}));
+}
+// Número e chave que o próprio XML declara
+function dadosDoXML(texto) {
+  const t = String(texto || '');
+  const n = /<nNF>\s*(\d+)\s*<\/nNF>/i.exec(t);
+  const c = /<chNFe>\s*(\d{44})\s*<\/chNFe>/i.exec(t) || /\bId\s*=\s*["']NFe(\d{44})["']/i.exec(t);
+  return { numero: n ? String(parseInt(n[1], 10)) : '', chave: c ? c[1] : '' };
+}
 
 function ehXML(item) {
   const mime = String(item.mime || '').toLowerCase();
@@ -314,28 +520,39 @@ function textoParaBase64(txt) {
 async function mandarXMLaoDrive(numero, chave, pend, texto) {
   const amostra = String(texto || '').slice(0, 120).replace(/\s+/g, ' ');
   if (!/<\s*(nfeProc|NFe|procEventoNFe)\b/i.test(String(texto || ''))) {
-    await chrome.storage.local.remove(_XML_PEND);
-    avisarAbasSefaz({ action: 'XML_RESULTADO', ok: false, numero: numero,
+    await fimXML(numero, false, {
       erro: (/^\s*</.test(texto || '') ? 'veio uma página em vez do XML' : 'o arquivo não parece um XML de NF-e') +
             ' (' + String(texto || '').length + ' caracteres: "' + amostra + '")' });
     return;
   }
+  /* O arquivo tem de ser DESTA nota. A consulta abre pela chave, então o
+     engano é raro — mas XML de outra nota arquivado com este número ficaria
+     errado para sempre, e ninguém abre XML para conferir. */
+  const doXML = dadosDoXML(texto);
+  if ((chave && doXML.chave && doXML.chave !== chave) ||
+      (!doXML.chave && doXML.numero && doXML.numero !== String(parseInt(numero, 10)))) {
+    await fimXML(numero, false, { erro: 'o XML que veio é de outra nota (nº ' + (doXML.numero || '?') + ')' });
+    return;
+  }
   const d = (pend && pend.dados) || {};
+  /* Ticket, contrato, data e placa só vão quando os dados são DESTA nota.
+     Em lote (🧾 XMLs da consulta) os dados à mão são os da emissão aberta na
+     aba, de outra nota: mandá-los punha o XML na pasta da pesagem errada.
+     Sem eles o servidor acha a pesagem pelo número, na aba NFAs_Emitidas. */
+  const meus = !!(pend && pend.daNota);
+  const prod = ((d.produtos || [])[0]) || {};
   try {
     const resp = await postGAS({
       action: 'arquivarXMLnfa',
       token: d.sessao || '',
-      numero_nfa: numero, chave: chave, base64: textoParaBase64(texto),
-      ticket_id: d.ticket_id || '', contrato: d.contrato_id || '',
-      data: d.data_transporte || '', placa: d.placa || ''
+      numero_nfa: numero, chave: chave || doXML.chave || '', base64: textoParaBase64(texto),
+      ticket_id: meus ? (d.ticket_id || '') : '', contrato: meus ? (d.contrato_id || '') : '',
+      data: meus ? (d.data_transporte || '') : '', placa: meus ? (d.placa || '') : '',
+      produto: meus ? (prod.grupo || prod.produto || '') : ''
     });
-    await chrome.storage.local.remove(_XML_PEND);
-    avisarAbasSefaz({ action: 'XML_RESULTADO', ok: !!(resp && resp.ok), numero: numero,
-      url: (resp && resp.url) || '', erro: (resp && resp.erro) || '' });
+    await fimXML(numero, !!(resp && resp.ok), { url: (resp && resp.url) || '', erro: (resp && resp.erro) || '' });
   } catch (e) {
-    await chrome.storage.local.remove(_XML_PEND);
-    avisarAbasSefaz({ action: 'XML_RESULTADO', ok: false, numero: numero,
-      erro: 'li o XML, mas o servidor não respondeu: ' + e.message });
+    await fimXML(numero, false, { erro: 'li o XML, mas o servidor não respondeu: ' + e.message });
   }
 }
 /* Procura o botão "Baixar XML" e clica UMA vez (duas geram "(1).xml").
@@ -453,28 +670,37 @@ function baixarXMLdaNota(msg) {
   const numero = String((msg && msg.numero) || '').replace(/\D/g, '');
   if (chave.length !== 44) return Promise.resolve({ ok: false, erro: 'chave de acesso com ' + chave.length + ' dígitos (precisa de 44)' });
   if (!numero) return Promise.resolve({ ok: false, erro: 'sem o número da nota' });
-  trabalharXML(numero, chave, (msg && msg.dados) || null);
+  /* Um XML por vez: o renomeador do Chrome e o grampo da página guardam uma
+     nota só. Dois pedidos juntos (duas abas com o painel aberto) trocariam
+     os arquivos entre si. */
+  if (_xmlOcupado) return Promise.resolve({ ok: false, ocupado: true, erro: 'já há um XML sendo baixado — espere terminar' });
+  _xmlOcupado = true;
+  (async () => {
+    try {
+      // nota que está na fila: valem os dados guardados no registro DELA
+      const naFila = (await lerFilaXML()).find(x => x.numero === numero && x.chave === chave);
+      if (naFila) await trabalharXML(numero, chave, naFila.dados, true);
+      else await trabalharXML(numero, chave, (msg && msg.dados) || null, false);
+    } finally { _xmlOcupado = false; }
+  })();
   return Promise.resolve({ ok: true, iniciado: true, numero: numero });
 }
+let _xmlOcupado = false;
 function _passoXML(numero, texto) {
   avisarAbasSefaz({ action: 'XML_ANDAMENTO', numero: numero, passo: texto });
 }
-async function trabalharXML(numero, chave, dadosMsg) {
+async function trabalharXML(numero, chave, dadosMsg, daNota) {
   let tab = null;
   try {
     const store = await chrome.storage.local.get('nfa_pendente');
     const dados = dadosMsg || store.nfa_pendente || {};
-    await chrome.storage.local.set({ [_XML_PEND]: { numero, chave, dados, ts: Date.now() } });
+    await chrome.storage.local.set({ [_XML_PEND]: { numero, chave, dados, daNota: !!daNota, ts: Date.now() } });
 
     _passoXML(numero, 'abrindo a nota no NFeWeb');
     tab = await chrome.tabs.create({ url: URL_CONSULTA_XML + chave, active: false });
 
     const r = await clicarBaixarXML(tab.id, (t) => _passoXML(numero, t), () => grampearXML(tab.id));
-    if (!r.ok) {
-      await chrome.storage.local.remove(_XML_PEND);
-      avisarAbasSefaz({ action: 'XML_RESULTADO', ok: false, numero: numero, erro: r.erro });
-      return;
-    }
+    if (!r.ok) { await fimXML(numero, false, { erro: r.erro }); return; }
     _passoXML(numero, 'lendo o XML');
     // O arquivo também cai em Downloads (renomeado pelo onDeterminingFilename),
     // mas quem manda o conteúdo ao Drive é o grampo: o endereço do download não
@@ -485,16 +711,14 @@ async function trabalharXML(numero, chave, dadosMsg) {
       colhido = await colherXML(tab.id);
     }
     if (!colhido.pronto) {
-      await chrome.storage.local.remove(_XML_PEND);
-      avisarAbasSefaz({ action: 'XML_RESULTADO', ok: false, numero: numero,
+      await fimXML(numero, false, {
         erro: 'o arquivo baixou, mas não consegui ler o conteúdo na página' +
-              (colhido.erro ? ' (' + colhido.erro + ')' : '') + ' — use "🧾 Anexar XML"' });
+              (colhido.erro ? ' (' + colhido.erro + ')' : '') + ' — use "📎 Anexar arquivos da nota"' });
       return;
     }
     await mandarXMLaoDrive(numero, chave, (await chrome.storage.local.get(_XML_PEND))[_XML_PEND], colhido.txt);
   } catch (e) {
-    await chrome.storage.local.remove(_XML_PEND);
-    avisarAbasSefaz({ action: 'XML_RESULTADO', ok: false, numero: numero, erro: e.message });
+    await fimXML(numero, false, { erro: e.message });
   } finally {
     if (tab) setTimeout(() => { try { chrome.tabs.remove(tab.id, () => chrome.runtime.lastError); } catch (e) {} }, 4000);
   }
@@ -573,18 +797,22 @@ async function capturarPDFbaixado(item) {
     _downloadsVistos.add(item.id);
     _registrandoAgora = true;
     console.log('[FAV BG] PDF baixado detectado — registrando NFA...', item.url);
-    const b64 = await lerPDFbase64(item.url);
+    const lido = await lerNotaDoDownload(item);
+    const b64 = lido && lido.b64;
     if (!b64) {
       console.log('[FAV BG] não consegui ler o PDF baixado — use o botão de anexar no painel');
       avisarAbasSefaz({ action: 'NFA_FALHOU', erro: 'não consegui ler o PDF baixado' });
       return;
     }
-    /* O número lido na tela da SEFAZ vale mais que qualquer tentativa de achá-lo
-       dentro do PDF — e este caminho automático simplesmente não o mandava.
-       Resultado: o servidor nunca recebia número nesta via. */
-    const numeroTela = await numeroNFAnaAba();
-    if (numeroTela) console.log('[FAV BG] número da nota lido na tela:', numeroTela);
-    const data = await processarPDF({ pdf_base64: b64, dados_nfa: dados, numero_nfa: numeroTela });
+    if (lido.numero) console.log('[FAV BG] chave de acesso lida do PDF — nota nº', lido.numero);
+    /* O número vem da chave impressa no PDF. A tela da SEFAZ fica de reserva,
+       só para o PDF que não deu para ler. */
+    const data = await registrarNota(b64, dados, numeroNFAnaAba, lido);
+    if (data && data.sem_chave) {
+      console.log('[FAV BG] o PDF baixado não tem chave de acesso — não é a nota');
+      avisarAbasSefaz({ action: 'NFA_SEM_NUMERO', sem_chave: true, erro: data.erro, bytes: b64.length });
+      return;
+    }
     if (data && data.sem_numero) {
       /* Sem número não se registra nada. Quase sempre quer dizer que o arquivo
          baixado não é a nota: a própria tela do formulário da SEFAZ também vira
@@ -598,7 +826,7 @@ async function capturarPDFbaixado(item) {
       console.log('[FAV BG] NFA registrada automaticamente: nº', data.numero_nfa);
       const nomeFinal = await regravarComNumero(item, b64, dados, data.numero_nfa);
       avisarAbasSefaz({ action: 'NFA_REGISTRADA', numero_nfa: data.numero_nfa, arquivo: nomeFinal,
-        drive_url: data.drive_url, pasta_url: data.pasta_url, placa: dados.placa });
+        drive_url: data.drive_url, pasta_url: data.pasta_url, placa: dados.placa, chave: data.chave || '' });
     } else {
       avisarAbasSefaz({ action: 'NFA_FALHOU', erro: (data && data.erro) || 'o servidor recusou' });
     }
@@ -661,8 +889,9 @@ async function reenviarRegistroPendente() {
       await chrome.storage.local.remove(_REG_PEND);
       chrome.storage.local.remove('nfa_pendente');
       chrome.storage.local.set({ nfa_concluida: data });
+      if (pend.chave) await enfileirarXML(data.numero_nfa, pend.chave, pend);
       avisarAbasSefaz({ action: 'NFA_REGISTRADA', numero_nfa: data.numero_nfa,
-        drive_url: data.drive_url, pasta_url: data.pasta_url, placa: pend.placa });
+        drive_url: data.drive_url, pasta_url: data.pasta_url, placa: pend.placa, chave: pend.chave || '' });
     }
     return data;
   } catch (e) { return { ok: false, erro: e.message }; }
@@ -672,6 +901,18 @@ async function reenviarRegistroPendente() {
    gravado de novo (a partir do próprio conteúdo, sem baixar nada de volta) e
    o provisório é apagado. Quem preferir não guardar cópia local desmarca no
    popup e aí só o provisório é apagado. */
+function _downloadAtual(id) {
+  return new Promise(r => { try { chrome.downloads.search({ id: id }, (its) => r((its && its[0]) || null)); } catch (e) { r(null); } });
+}
+// Só dá para apagar o arquivo de um download que já terminou
+async function _esperarDownloadPronto(id, ms) {
+  const fim = Date.now() + (ms || 10000);
+  for (;;) {
+    const it = await _downloadAtual(id);
+    if (!it || it.state !== 'in_progress' || Date.now() > fim) return it;
+    await new Promise(r => setTimeout(r, 400));
+  }
+}
 async function regravarComNumero(item, b64, dados, numero_nfa) {
   const cfg = await lerCfg();
   const apagarProvisorio = () => {
@@ -680,9 +921,20 @@ async function regravarComNumero(item, b64, dados, numero_nfa) {
       chrome.downloads.erase({ id: item.id }, () => chrome.runtime.lastError);
     } catch (e) { console.log('[FAV BG] não consegui limpar o Downloads:', e); }
   };
-  if (!cfg.manter) { apagarProvisorio(); return null; }
   const pasta = _pastaLimpa(cfg.pasta);
   const nome = (pasta ? pasta + '/' : '') + nomeFinalNFA(dados, numero_nfa);
+  /* O caso de sempre agora: a chave foi lida a tempo e o arquivo JÁ nasceu com
+     o nome final. Pergunta-se ao Chrome como o arquivo se chama (e não a uma
+     variável daqui, que some quando o service worker dorme): se já é o nome
+     final, não há nada a regravar. */
+  const atual = await _esperarDownloadPronto(item.id, 10000);
+  const base = String((atual && atual.filename) || '').split(/[\\/]/).pop();
+  if (base && base === nomeFinalNFA(dados, numero_nfa)) {
+    if (!cfg.manter) { apagarProvisorio(); return null; }
+    console.log('[FAV BG] NFA já nasceu com o nome final:', nome);
+    return nome;
+  }
+  if (!cfg.manter) { apagarProvisorio(); return null; }
   try {
     await new Promise((resolve, reject) => {
       chrome.downloads.download({
@@ -699,12 +951,42 @@ async function regravarComNumero(item, b64, dados, numero_nfa) {
     return null;
   }
 }
-async function processarPDF(msg) {
+/* Registro de uma nota a partir do PDF — o mesmo caminho para o PDF baixado
+   sozinho e para o escolhido à mão no painel.
+   numeroReserva: o número lido na tela (texto, ou função que o busca); só é
+   usado quando o PDF não deu para ler. */
+async function registrarNota(b64, dados, numeroReserva, lido) {
+  if (!dados) return { ok: false, erro: 'sem os dados da NFA — emita pelo app para registrar' };
+  let nota = lido;
+  if (!nota) { try { nota = await notaDoPDF(b64); } catch (e) { nota = null; } }
+  nota = nota || { chave: '', numero: '', legivel: false };
+  let numero = nota.numero || '';
+  if (!numero && nota.legivel) {
+    /* PDF com texto e sem chave de acesso não é a DANFE. Nada vai ao servidor;
+       o envio fica guardado para o caso de a pessoa garantir que é a nota e
+       informar o número (🔢). */
+    try { await chrome.storage.local.set({ [_REG_PEND]: montarPayloadNFA({ pdf_base64: b64, dados_nfa: dados }) }); } catch (_) {}
+    return { ok: false, sem_numero: true, sem_chave: true,
+      erro: 'Este PDF não tem chave de acesso — não parece ser a nota (a tela do formulário da SEFAZ também vira PDF).' };
+  }
+  if (!numero) {
+    try { numero = typeof numeroReserva === 'function' ? await numeroReserva() : String(numeroReserva || ''); }
+    catch (e) { numero = ''; }
+  }
+  const data = await processarPDF({ pdf_base64: b64, dados_nfa: dados, numero_nfa: numero, chave: nota.chave });
+  if (data && data.ok && nota.chave) {
+    try { await enfileirarXML(data.numero_nfa || numero, nota.chave, dados); } catch (e) {}
+  }
+  if (data) data.chave = nota.chave || '';
+  return data;
+}
+function montarPayloadNFA(msg) {
   const { pdf_base64, pdf_url, dados_nfa } = msg;
-  const payload = {
+  return {
     action: 'processarNFA', pdf_base64, pdf_url,
     token: dados_nfa.sessao || '',         // sessão de quem abriu a emissão no app
-    numero_nfa: msg.numero_nfa || '',      // lido na tela da SEFAZ pelo content script
+    numero_nfa: msg.numero_nfa || '',      // tirado da chave de acesso (ou lido na tela)
+    chave: msg.chave || '',                // chave de acesso lida do PDF
     ticket_id: dados_nfa.ticket_id, contrato_id: dados_nfa.contrato_id,
     // placa e data → a nota é arquivada também na pasta da placa, junto das fotos
     placa: dados_nfa.placa, data_transporte: dados_nfa.data_transporte,
@@ -714,6 +996,9 @@ async function processarPDF(msg) {
     destinatario_whatsapp: dados_nfa.destinatario_whatsapp,
     data_emissao: new Date().toISOString(), produtos: dados_nfa.produtos
   };
+}
+async function processarPDF(msg) {
+  const payload = montarPayloadNFA(msg);
   let data;
   try {
     data = await postGAS(payload);
@@ -750,7 +1035,7 @@ async function registrarComNumeroInformado(numero) {
 async function _registrarComNumero(numero) {
   const st = await chrome.storage.local.get(_REG_PEND);
   const pend = st[_REG_PEND];
-  if (!pend) return { ok: false, erro: 'não há registro guardado — use "📄 Registrar NFA emitida"' };
+  if (!pend) return { ok: false, erro: 'não há registro guardado — use "📎 Anexar arquivos da nota"' };
   pend.numero_nfa = numero;
   try {
     const data = await postGAS(pend);
