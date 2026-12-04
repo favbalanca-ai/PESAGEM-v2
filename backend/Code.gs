@@ -1314,6 +1314,10 @@ function _salvarPesagemSemLock(o){
   var cor=st==="EXCEDIDO"?"#fce8e8":st==="ATENCAO"?"#fff3cd":st!==""?"#e8f5e9":"#fff9e6";
   sh.getRange(row,1,1,linha.length).setBackground(cor);
   if(st!==""){sh.getRange(row,18).setValue("Finalizado - "+st).setFontWeight("bold").setFontColor(st==="EXCEDIDO"?"#c0392b":"#1a5c45");}
+  /* Pesagem que CHEGA já finalizada (o aparelho estava sem rede na entrada e
+     só mandou no fim) nunca passava pela atualização — o contrato e o estoque
+     ficavam sem essa carga até alguém apertar Recalcular. */
+  if(st!==""){ recalcularVolumeContratos(); _atualizarEstoque(); }
   return{ok:true,id:s(o.id),row:row};
 }
 
@@ -1479,14 +1483,16 @@ function _atualizarPesagemSemLock(o){
   faixa.setValues([v]);
 
   if(st!==""){sh.getRange(row,1,1,25).setBackground(cor);sh.getRange(row,18).setFontWeight("bold").setFontColor(st==="EXCEDIDO"?"#c0392b":"#1a5c45");}
-  /* Só na VIRADA para finalizado. O app reenvia a mesma pesagem de propósito
-     (fila + sync + Android), e cada reenvio de um ticket já finalizado somava
-     a saída no estoque de novo: 40.000 kg viravam 80.000, 120.000... O que
-     mede se é a primeira vez é o status que estava na planilha. */
+  /* O app reenvia a mesma pesagem de propósito (fila + sync + Android). Contrato
+     e estoque são RECALCULADOS do zero a partir das pesagens, então repetir não
+     soma nada em dobro — antes a baixa era uma soma, e cada reenvio de um
+     ticket finalizado tirava a carga do estoque outra vez.
+     (A condição antiga comparava com "ATENÇÃO", com acento, e o status chega
+     como "ATENCAO": esses tickets nunca atualizavam nada.) */
   var jaEstavaFinalizado=statusAntes.toLowerCase().indexOf("finaliz")>=0;
-  if(st==="CONFORME"||st==="ATENÇÃO"||st==="EXCEDIDO"){
-    if(!jaEstavaFinalizado) _baixarEstoqueExpedicao(o);
-    recalcularVolumeContratos();   // idempotente: recalcula do zero a partir das pesagens
+  if(st!==""){
+    recalcularVolumeContratos();
+    _atualizarEstoque();
   }
   return{ok:true,id:s(o.id),atualizado:true,repetido:jaEstavaFinalizado};
 }
@@ -1556,6 +1562,7 @@ function juntarPesagensDuplicadas(){
         sh.deleteRow(linhas[i]);
       }
       recalcularVolumeContratos();     // o entregue/saldo estava inflado pelas duplas
+      _atualizarEstoque();
       return {ok:true,movidas:linhas.length,grupos:v.grupos.length};
     }catch(e){ return {ok:false,erro:e.message}; }
   });
@@ -1676,37 +1683,56 @@ function delContrato(num){
 // ══════════════════════════════════════════════════════════════
 // RECEPÇÃO
 // ══════════════════════════════════════════════════════════════
-function salvarRecepcao(o){
+/* Mesma serialização da pesagem: o app reenvia a recepção quando a resposta se
+   perde, e dois envios ao mesmo tempo gravavam a carga duas vezes. */
+function salvarRecepcao(o){ return _comLock(function(){ return _salvarRecepcaoSemLock(o); }); }
+function _salvarRecepcaoSemLock(o){
   var ss=SpreadsheetApp.openById(PLANILHA_ID);
   var sh=ss.getSheetByName("Recepcao");
   if(!sh){configurarPlanilha();sh=ss.getSheetByName("Recepcao");}
   if(sh.getLastRow()>1){
     var ids=sh.getRange(2,1,sh.getLastRow()-1,1).getValues();
-    for(var i=0;i<ids.length;i++){if(s(ids[i][0])===s(o.id))return atualizarRecepcao(o);}
+    for(var i=0;i<ids.length;i++){if(s(ids[i][0])===s(o.id))return _atualizarRecepcaoNaLinha(sh,i+2,o);}
   }
   var linha=[s(o.id),s(o.data),s(o.hora),s(o.safra),s(o.talhaoCod),s(o.talhaoNome),s(o.cultura),s(o.variedade),s(o.placa),s(o.motorista),s(o.cpf),s(o.tipoCaminhao),n(o.balanca)||0,n(o.tara),n(o.bruto),n(o.umidade),n(o.impureza),n(o.descUmidadeKg),n(o.descImpurezaKg),n(o.pesoLiquidoKg),n(o.sacas),n(o.scHa),s(o.status||"Finalizado"),s(o.funcionario),s(o.dataHoraFim||agora()),s(o.obs)];
   sh.appendRow(linha);
   sh.getRange(sh.getLastRow(),1,1,linha.length).setBackground("#e8f5e9");
-  _somarEstoqueRecepcao(s(o.safra),s(o.cultura),n(o.sacas));
+  _atualizarEstoque();
   return{ok:true,id:s(o.id)};
 }
 
+/* Recepção reenviada (mesmo id): atualiza a linha.
+   Esta rotina escrevia UMA COLUNA À ESQUERDA do certo desde que a coluna
+   Balanca (13) entrou na aba: a tara ia para Balanca, o bruto para Tara... as
+   sacas para Peso_Liquido e o sc/ha para Sacas. Uma recepção reenviada ficava
+   com a quantidade errada, e o estoque junto. Agora as colunas 14 a 23 vão
+   de uma vez, no lugar certo, e a data de fim vai para a 25. */
+function _atualizarRecepcaoNaLinha(sh,row,o){
+  sh.getRange(row,14,1,10).setValues([[n(o.tara),n(o.bruto),n(o.umidade),n(o.impureza),
+    n(o.descUmidadeKg),n(o.descImpurezaKg),n(o.pesoLiquidoKg),n(o.sacas),n(o.scHa),s(o.status||"Finalizado")]]);
+  sh.getRange(row,25).setValue(s(o.dataHoraFim||agora()));
+  _atualizarEstoque();
+  return{ok:true,atualizado:true};
+}
 function atualizarRecepcao(o){
-  var ss=SpreadsheetApp.openById(PLANILHA_ID);var sh=ss.getSheetByName("Recepcao");
-  if(!sh||sh.getLastRow()<2)return salvarRecepcao(o);
-  var ids=sh.getRange(2,1,sh.getLastRow()-1,1).getValues();
-  for(var i=0;i<ids.length;i++){
-    if(s(ids[i][0])===s(o.id)){
-      var row=i+2;
-      sh.getRange(row,13).setValue(n(o.tara));sh.getRange(row,14).setValue(n(o.bruto));
-      sh.getRange(row,15).setValue(n(o.umidade));sh.getRange(row,16).setValue(n(o.impureza));
-      sh.getRange(row,17).setValue(n(o.descUmidadeKg));sh.getRange(row,18).setValue(n(o.descImpurezaKg));
-      sh.getRange(row,19).setValue(n(o.pesoLiquidoKg));sh.getRange(row,20).setValue(n(o.sacas));sh.getRange(row,21).setValue(n(o.scHa));
-      sh.getRange(row,22).setValue(s(o.status||"Finalizado"));sh.getRange(row,24).setValue(s(o.dataHoraFim||agora()));
-      return{ok:true,atualizado:true};
+  return _comLock(function(){
+    var sh=SpreadsheetApp.openById(PLANILHA_ID).getSheetByName("Recepcao");
+    if(sh&&sh.getLastRow()>1){
+      var ids=sh.getRange(2,1,sh.getLastRow()-1,1).getValues();
+      for(var i=0;i<ids.length;i++){ if(s(ids[i][0])===s(o.id)) return _atualizarRecepcaoNaLinha(sh,i+2,o); }
     }
-  }
-  return salvarRecepcao(o);
+    return _salvarRecepcaoSemLock(o);
+  });
+}
+/* Linha que a rotina antiga deixou deslocada: a coluna sc_ha (22) ficou com o
+   texto do status. Devolve a linha no lugar certo, para leitura — a planilha
+   não é mexida. Balanca e Funcionario dessa linha se perderam na época. */
+function _linhaRecepcao(r){
+  if(s(r[21]).toLowerCase().indexOf("finaliz")<0) return r;
+  var c=r.slice();
+  for(var i=22;i>=13;i--) c[i]=r[i-1];
+  c[12]=0; c[24]=r[23]; c[23]="";
+  return c;
 }
 
 function listarRecepcoes(){
@@ -1715,7 +1741,7 @@ function listarRecepcoes(){
   var dados=sh.getRange(2,1,sh.getLastRow()-1,26).getValues();
   var lista=[];
   for(var i=0;i<dados.length;i++){
-    var r=dados[i];if(!s(r[0]))continue;
+    var r=_linhaRecepcao(dados[i]);if(!s(r[0]))continue;
     // Colunas alinhadas ao cabeçalho: 13 Tara,14 Bruto,15 Umid,16 Impur,17 DescU,18 DescI,
     // 19 PesoLiq,20 Sacas,21 sc_ha,22 Status,23 Funcionario,24 DataHora_Fim,25 Obs
     lista.push({id:s(r[0]),data:fmtD(r[1]),hora:fmtH(r[2]),safra:s(r[3]),talhaoCod:s(r[4]),talhaoNome:s(r[5]),cultura:s(r[6]),variedade:s(r[7]),placa:s(r[8]),motorista:s(r[9]),cpf:s(r[10]),tipoCaminhao:s(r[11]),balanca:n(r[12]),tara:n(r[13]),bruto:n(r[14]),umidade:n(r[15]),impureza:n(r[16]),descUmidadeKg:n(r[17]),descImpurezaKg:n(r[18]),pesoLiquidoKg:n(r[19]),sacas:n(r[20]),scHa:n(r[21]),status:s(r[22]),funcionario:s(r[23]),dataHoraFim:fmtDH(r[24]),obs:s(r[25])});
@@ -1810,45 +1836,190 @@ function salvarPermissoes(permissoes){
 // ══════════════════════════════════════════════════════════════
 // ESTOQUE
 // ══════════════════════════════════════════════════════════════
-function _somarEstoqueRecepcao(safra,cultura,sacas){if(!safra||!cultura||!sacas)return;_upsertEstoque(safra,cultura,sacas,0);}
+/* A aba Estoque é RECALCULADA do zero, nunca somada:
+     ENTRADAS = recepções finalizadas (aba Recepcao), por safra e cultura;
+     SAÍDAS   = pesagens finalizadas (aba Pesagem), pelo contrato de cada uma;
+     SALDO    = entradas − saídas.
+   Antes a saída era gravada com o nome do produto do CONTRATO, que é o nome
+   inteiro da SEFAZ ("SOJA TRANSGENICA EM GRAO KG PRODUTOR/EXTRATOR") e com a
+   safra do contrato ("2025/2026"). Nunca coincidia com a linha da colheita
+   ("2025/26" · "Soja"), então cada venda abria uma linha nova, com entrada 0,
+   e o saldo de Soja/Milho/Sorgo não baixava. A tabela enchia de nomes de nota
+   fiscal e o estoque de verdade ficava parado.
+   Agora o produto do contrato é reduzido ao GRUPO (a 1ª palavra: SOJA, MILHO,
+   SORGO — a mesma regra do painel do app) e a saída cai na linha da colheita
+   daquele grupo. */
+function _normEst(v){
+  var t=s(v);
+  try{ t=t.normalize("NFD").replace(/[̀-ͯ]/g,""); }catch(e){}
+  return t.toUpperCase().replace(/\s+/g," ").trim();
+}
+function _grupoEst(v){ return _normEst(v).split(/[\s\-]/)[0]; }
+// "MILHO" e "milho" são a mesma cultura; na tabela aparece "Milho"
+function _tituloEst(v){
+  return s(v).replace(/\s+/g," ").trim().toLowerCase().replace(/(^|\s)\S/g,function(c){ return c.toUpperCase(); });
+}
+/* Os dois anos da safra, para casar a do contrato com a da colheita:
+   "2025/26", "2025/2026" e "2025/26 Safrinha" → "2025/2026". Sem ano, "". */
+function _anosSafra(v){
+  var m=/(\d{4})\s*[\/\-]\s*(\d{4}|\d{2})(?!\d)/.exec(s(v));
+  if(m) return m[1]+"/"+(m[2].length===2 ? m[1].substring(0,2)+m[2] : m[2]);
+  m=/(\d{4})/.exec(s(v));
+  return m ? m[1]+"/"+m[1] : "";
+}
+function _r2(x){ return Math.round(n(x)*100)/100; }
 
-// Reconstroi a aba Estoque a partir da aba Recepcao (entradas). Preserva as
-// saidas ja registradas. Use quando lancamentos forem feitos direto na planilha.
-function recalcularEstoque(){
+function _montarEstoque(ss){
+  // 1) ENTRADAS — recepções finalizadas, uma vez cada (id repetido não conta 2x)
+  var linhas={}, ordem=[], vistosR={}, tortas=0;
+  var shR=ss.getSheetByName("Recepcao");
+  if(shR&&shR.getLastRow()>1){
+    var nc=Math.min(Math.max(23,shR.getLastColumn()),shR.getMaxColumns());
+    var R=shR.getRange(2,1,shR.getLastRow()-1,nc).getValues();
+    for(var j=0;j<R.length;j++){
+      var bruta=R[j], r=_linhaRecepcao(bruta);
+      if(r!==bruta) tortas++;
+      var idR=s(r[0]); if(idR){ if(vistosR[idR]) continue; vistosR[idR]=1; }
+      var safra=s(r[3]).replace(/\s+/g," ").trim(), cultura=s(r[6]), sacas=n(r[20]);
+      if(!safra||!_normEst(cultura)||!sacas) continue;
+      var stR=s(r[22]).toLowerCase();
+      if(stR && stR.indexOf("finaliz")<0) continue;          // recepção ainda aberta
+      var k=safra.toLowerCase()+"|"+_normEst(cultura);
+      if(!linhas[k]){
+        linhas[k]={safra:safra,cultura:_tituloEst(cultura),grupo:_grupoEst(cultura),anos:_anosSafra(safra),ent:0,sai:0};
+        ordem.push(k);
+      }
+      linhas[k].ent+=sacas;
+    }
+  }
+
+  // 2) CONTRATOS — de que grupo e de que safra é cada um
+  var contr={}, listaC=[];
+  var shC=ss.getSheetByName(ABA_CONTRATOS);
+  if(shC&&shC.getLastRow()>1){
+    var C=shC.getRange(2,1,shC.getLastRow()-1,NUM_COLS_CONTRATO).getValues();
+    for(var i=0;i<C.length;i++){
+      var id=s(C[i][COL.ID-1]); if(!id) continue;
+      var stC=s(C[i][COL.STATUS-1]);
+      if(stC==="Inativo"||stC==="Nao") continue;              // contrato apagado no app
+      if(s(C[i][COL.UNIDADE-1]).toUpperCase().indexOf("CAB")===0) continue;   // gado não é estoque de grão
+      var prod=s(C[i][COL.PRODUTO-1]), g=_grupoEst(prod);
+      if(!g) continue;
+      var c={grupo:g,produto:prod,anos:_anosSafra(C[i][COL.SAFRA-1]),volSc:n(C[i][COL.VOL_TOTAL-1])/60,entSc:0};
+      contr[_ctKey(id)]=c; listaC.push(c);
+    }
+  }
+
+  // 3) SAÍDAS — pesagens finalizadas, uma vez cada, somadas por grupo e safra
+  var vend={}, vistosP={};
+  var shP=ss.getSheetByName("Pesagem");
+  if(shP&&shP.getLastRow()>1){
+    var P=shP.getRange(2,1,shP.getLastRow()-1,18).getValues();
+    for(var q=0;q<P.length;q++){
+      var idP=s(P[q][0]); if(!idP||vistosP[idP]) continue;
+      if(s(P[q][17]).toLowerCase().indexOf("finaliz")<0) continue;
+      var ct=contr[_ctKey(P[q][3])]; if(!ct) continue;
+      vistosP[idP]=1;
+      var sc=n(P[q][16])*1000/60;
+      if(!sc) continue;
+      ct.entSc+=sc;
+      if(!vend[ct.grupo]) vend[ct.grupo]={};
+      vend[ct.grupo][ct.anos]=(vend[ct.grupo][ct.anos]||0)+sc;
+    }
+  }
+
+  // 4) cada saída na linha da colheita do seu grupo
+  var porGrupo={};
+  ordem.forEach(function(k){ var L=linhas[k]; (porGrupo[L.grupo]=porGrupo[L.grupo]||[]).push(L); });
+  Object.keys(vend).forEach(function(g){
+    var rg=porGrupo[g];
+    if(!rg) return;                                  // vendido sem colheita lançada: ver nota no fim
+    rg.sort(function(a,b){ return a.anos<b.anos?-1:a.anos>b.anos?1:0; });      // safra mais antiga primeiro
+    Object.keys(vend[g]).forEach(function(anos){
+      var v=vend[g][anos];
+      // a safra do contrato escolhe a linha; contrato sem safra (ou de safra
+      // que não tem colheita lançada) é repartido pelas linhas do grupo
+      var alvo=anos ? rg.filter(function(L){ return L.anos===anos; }) : [];
+      if(!alvo.length) alvo=rg;
+      var tot=0; alvo.forEach(function(L){ tot+=L.ent; });
+      alvo.forEach(function(L,ix){ L.sai+= tot>0 ? v*L.ent/tot : (ix===0?v:0); });
+    });
+    /* Vendeu de uma safra mais do que ela colheu: o grão saiu do mesmo silo,
+       então o que passa abate das outras safras do grupo. Sem isso uma linha
+       zerava e a outra ficava com saldo que não existe. */
+    var excesso=0;
+    rg.forEach(function(L){ if(L.sai>L.ent){ excesso+=L.sai-L.ent; L.sai=L.ent; } });
+    rg.forEach(function(L){ if(excesso>0 && L.ent>L.sai){ var pega=Math.min(L.ent-L.sai,excesso); L.sai+=pega; excesso-=pega; } });
+    if(excesso>0) rg[rg.length-1].sai+=excesso;      // vendeu mais do que o grupo todo colheu
+  });
+
+  // 5) COMPROMETIDO — o que os contratos ainda têm a entregar, por grupo
+  var compG={};
+  listaC.forEach(function(c){ compG[c.grupo]=(compG[c.grupo]||0)+Math.max(0,c.volSc-c.entSc); });
+
+  var saida=ordem.map(function(k){ return linhas[k]; });
+  saida.sort(function(a,b){
+    return a.grupo<b.grupo?-1:a.grupo>b.grupo?1:(a.anos<b.anos?-1:a.anos>b.anos?1:(a.safra<b.safra?-1:a.safra>b.safra?1:0));
+  });
+  var comp={}, jaComp={};
+  saida.forEach(function(L){
+    if(jaComp[L.grupo]) return; jaComp[L.grupo]=1;
+    comp[L.safra+"|"+L.cultura]={safra:L.safra,cultura:L.cultura,comprometido_sc:_r2(compG[L.grupo]||0)};
+  });
+  /* Produto que só é vendido e não passa pela recepção (fruta que sai direto
+     do pomar) NÃO entra aqui: sem colheita lançada não há estoque para mostrar,
+     só uma linha de entrada 0 e saldo 0. O painel do app mostra esses produtos
+     por conta própria, a partir dos contratos. */
+  return {linhas:saida,comprometido:comp,recepcoes_desalinhadas:tortas};
+}
+
+/* Grava a aba Estoque inteira. As linhas que sobram são APAGADAS (não só
+   limpas): a aba virou "Tabela" do Sheets, e linha em branco ficava no meio
+   dela. */
+function _gravarEstoque(ss,est){
+  var sh=ss.getSheetByName("Estoque");
+  if(!sh){
+    sh=ss.insertSheet("Estoque");
+    sh.getRange(1,1,1,6).setValues([["Safra","Cultura","Entradas_sc","Saidas_sc","Saldo_sc","Ultima_Atualizacao"]])
+      .setBackground("#0f6e56").setFontColor("#fff").setFontWeight("bold");
+    sh.setFrozenRows(1);
+  }
+  var now=agora();
+  var linhas=est.linhas.map(function(L){
+    return [L.safra,L.cultura,_r2(L.ent),_r2(L.sai),_r2(Math.max(0,L.ent-L.sai)),now];
+  });
+  var antes=Math.max(0,sh.getLastRow()-1);
+  if(linhas.length) sh.getRange(2,1,linhas.length,6).setValues(linhas);
+  var sobra=antes-linhas.length;
+  if(sobra>0){
+    var ini=linhas.length+2;
+    if(linhas.length){
+      try{ sh.deleteRows(ini,sobra); }
+      catch(e){ sh.getRange(ini,1,sobra,6).clearContent(); }
+    } else sh.getRange(ini,1,sobra,6).clearContent();
+  }
+  return linhas.length;
+}
+/* Chamado a cada recepção gravada e a cada pesagem finalizada. Nunca derruba
+   quem chamou: a pesagem já está gravada, e o estoque se acerta na próxima. */
+function _atualizarEstoque(){
   try{
     var ss=SpreadsheetApp.openById(PLANILHA_ID);
-    // 1) preserva as saidas atuais por safra|cultura
-    var saidas={};
-    var shE=ss.getSheetByName("Estoque");
-    if(shE&&shE.getLastRow()>1){
-      var E=shE.getRange(2,1,shE.getLastRow()-1,6).getValues();
-      for(var i=0;i<E.length;i++){ saidas[s(E[i][0])+"|"+s(E[i][1])]=n(E[i][3]); }
-    }
-    // 2) recomputa as entradas somando as sacas da aba Recepcao (col 4=safra, 7=cultura, 21=sacas)
-    var entradas={};
-    var shR=ss.getSheetByName("Recepcao");
-    if(shR&&shR.getLastRow()>1){
-      var nc=Math.max(21,shR.getLastColumn());
-      var R=shR.getRange(2,1,shR.getLastRow()-1,nc).getValues();
-      for(var j=0;j<R.length;j++){
-        var safra=s(R[j][3]), cultura=s(R[j][6]), sacas=n(R[j][20]);
-        if(!safra||!cultura||!sacas)continue;
-        var k=safra+"|"+cultura; entradas[k]=(entradas[k]||0)+sacas;
-      }
-    }
-    // 3) reescreve a aba Estoque com entradas recomputadas + saidas preservadas
-    if(!shE){configurarPlanilha();shE=ss.getSheetByName("Estoque");}
-    if(shE.getLastRow()>1) shE.getRange(2,1,shE.getLastRow()-1,6).clearContent();
-    var chaves={}; Object.keys(entradas).forEach(function(k){chaves[k]=1;}); Object.keys(saidas).forEach(function(k){chaves[k]=1;});
-    var linhas=[], now=agora();
-    Object.keys(chaves).forEach(function(k){
-      var p=k.split("|"), ent=entradas[k]||0, sai=saidas[k]||0;
-      linhas.push([p[0],p[1],ent,sai,Math.max(0,ent-sai),now]);
-    });
-    if(linhas.length) shE.getRange(2,1,linhas.length,6).setValues(linhas);
-    var rc=recalcularVolumeContratos();   // o botão 🔄 Recalcular também acerta os contratos
-    return {ok:true, produtos:linhas.length, contratos:(rc&&rc.contratos)||0};
-  }catch(e){return {ok:false,erro:e.message};}
+    _gravarEstoque(ss,_montarEstoque(ss));
+  }catch(e){ Logger.log("atualizar estoque: "+e.message); }
+}
+// Botão 🔄 Recalcular do app: estoque e contratos, os dois do zero
+function recalcularEstoque(){
+  return _comLock(function(){
+    try{
+      var ss=SpreadsheetApp.openById(PLANILHA_ID);
+      var est=_montarEstoque(ss);
+      var qt=_gravarEstoque(ss,est);
+      var rc=recalcularVolumeContratos();
+      return {ok:true, produtos:qt, contratos:(rc&&rc.contratos)||0,
+              recepcoes_desalinhadas:est.recepcoes_desalinhadas};
+    }catch(e){return {ok:false,erro:e.message};}
+  });
 }
 /* Recalcula Vol_Entregue e Saldo de TODOS os contratos a partir das PESAGENS
    FINALIZADAS (mesma conta que o app usa na tela). Antes esses valores só eram
@@ -1893,63 +2064,18 @@ function recalcularVolumeContratos(){
   }catch(e){return {ok:false,erro:e.message};}
 }
 
-function _baixarEstoqueExpedicao(o){
-  var ss=SpreadsheetApp.openById(PLANILHA_ID);var sh=ss.getSheetByName(ABA_CONTRATOS);
-  if(!sh||sh.getLastRow()<2)return;
-  var dados=sh.getRange(2,1,sh.getLastRow()-1,NUM_COLS_CONTRATO).getValues();
-  for(var i=0;i<dados.length;i++){
-    if(s(dados[i][COL.ID-1])===s(o.numOrdem)){
-      var cultura=s(dados[i][COL.PRODUTO-1]);var safra=s(dados[i][COL.SAFRA-1]);
-      var sacas=n(o.cargaLiquida)*1000/60;
-      _upsertEstoque(safra,cultura,0,sacas);return;
-    }
-  }
-}
-function _upsertEstoque(safra,cultura,addEntrada,addSaida){
-  var ss=SpreadsheetApp.openById(PLANILHA_ID);var sh=ss.getSheetByName("Estoque");
-  if(!sh){configurarPlanilha();sh=ss.getSheetByName("Estoque");}
-  if(sh.getLastRow()>1){
-    var dados=sh.getRange(2,1,sh.getLastRow()-1,5).getValues();
-    for(var i=0;i<dados.length;i++){
-      if(s(dados[i][0])===safra&&s(dados[i][1])===cultura){
-        var row=i+2;var e=n(dados[i][2])+addEntrada;var sa=n(dados[i][3])+addSaida;
-        sh.getRange(row,3).setValue(e);sh.getRange(row,4).setValue(sa);
-        sh.getRange(row,5).setValue(Math.max(0,e-sa));sh.getRange(row,6).setValue(agora());return;
-      }
-    }
-  }
-  sh.appendRow([safra,cultura,addEntrada,addSaida,Math.max(0,addEntrada-addSaida),agora()]);
-}
+/* O app lê o estoque daqui. Vem da mesma conta que grava a aba, feita na hora
+   — a aba é o espelho, não a fonte: se alguém mexer nela à mão, o app não
+   herda o erro. */
 function listarEstoque(){
-  var ss=SpreadsheetApp.openById(PLANILHA_ID);var sh=ss.getSheetByName("Estoque");
-  if(!sh||sh.getLastRow()<2)return{ok:true,estoque:[],comprometido:{}};
-  var dados=sh.getRange(2,1,sh.getLastRow()-1,6).getValues();
-  var lista=[];
-  for(var i=0;i<dados.length;i++){
-    var r=dados[i];if(!s(r[0]))continue;
-    lista.push({safra:s(r[0]),cultura:s(r[1]),entradas_sc:n(r[2]),saidas_sc:n(r[3]),saldo_sc:n(r[4]),atualizacao:fmtDH(r[5])});
-  }
-  return{ok:true,estoque:lista,comprometido:_calcComprometido()};
-}
-function _calcComprometido(){
-  var ss=SpreadsheetApp.openById(PLANILHA_ID);var shC=ss.getSheetByName(ABA_CONTRATOS);var shP=ss.getSheetByName("Pesagem");
-  if(!shC||shC.getLastRow()<2)return{};
-  var contr=shC.getRange(2,1,shC.getLastRow()-1,NUM_COLS_CONTRATO).getValues();
-  var comp={};
-  for(var i=0;i<contr.length;i++){
-    var r=contr[i];
-    if(!s(r[COL.ID-1])||s(r[COL.STATUS-1])==="Inativo"||s(r[COL.STATUS-1])==="Nao")continue;
-    var num=s(r[COL.ID-1]);var cultura=s(r[COL.PRODUTO-1]);var safra=s(r[COL.SAFRA-1]);var vol=n(r[COL.VOL_TOTAL-1]);
-    var chave=safra+"|"+cultura;
-    if(!comp[chave])comp[chave]={safra:safra,cultura:cultura,comprometido_sc:0};
-    var jaCarregado=0;
-    if(shP&&shP.getLastRow()>1){
-      var pesos=shP.getRange(2,1,shP.getLastRow()-1,17).getValues();
-      for(var j=0;j<pesos.length;j++){var p=pesos[j];if(s(p[3])===num&&s(p[17]).indexOf("Finalizado")>=0){jaCarregado+=n(p[16])*1000/60;}}
-    }
-    comp[chave].comprometido_sc+=Math.max(0,vol-jaCarregado);
-  }
-  return comp;
+  var ss=SpreadsheetApp.openById(PLANILHA_ID);
+  var est=_montarEstoque(ss), now=agora(), lista=[];
+  est.linhas.forEach(function(L){
+    if(!L.safra) return;
+    lista.push({safra:L.safra,cultura:L.cultura,entradas_sc:_r2(L.ent),saidas_sc:_r2(L.sai),
+      saldo_sc:_r2(Math.max(0,L.ent-L.sai)),atualizacao:now});
+  });
+  return{ok:true,estoque:lista,comprometido:est.comprometido};
 }
 
 // ══════════════════════════════════════════════════════════════
