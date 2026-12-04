@@ -1608,7 +1608,7 @@ const SHEETS_URL = "https://script.google.com/macros/s/AKfycbwphW8C1gHcsb1YKPAGm
    o que viaja nelas é que deixou de ser um segredo compartilhado. */
 let TOKEN = '';
 const SESS_KEY = 'psess-v2';
-const APP_VER    = "v203"; // versão exibida no Diagnóstico (acompanha o cache do SW)
+const APP_VER    = "v204"; // versão exibida no Diagnóstico (acompanha o cache do SW)
 const SYNC_TAG   = "fav-sync-pendentes";
 
 /* ══ INDEXEDDB — fila compartilhada com o Service Worker ══════ */
@@ -2604,7 +2604,10 @@ function recalcularEstoqueApp(){
   fetch(SHEETS_URL,{method:'POST',headers:{'Content-Type':'text/plain'},body:JSON.stringify({acao:'recalcularEstoque',token:TOKEN})})
     .then(function(r){return r.json();})
     .then(function(j){
-      if(j&&j.ok){ toast('✅ Estoque recalculado ('+(j.produtos||0)+' produtos)'); carregarEstoque().then(function(){renderEstoqueProdutos();if(_dashTab==='geral')renderDashGeral();}); }
+      if(j&&j.ok){ toast('✅ Estoque recalculado ('+(j.produtos||0)+' linhas)');
+        // recepção que uma versão antiga do servidor gravou com as colunas deslocadas
+        if(j.recepcoes_desalinhadas>0){ try{ addLog('⚠️ '+j.recepcoes_desalinhadas+' recepção(ões) com colunas deslocadas na aba Recepcao — lidas no lugar certo, mas vale conferir a planilha','warn'); }catch(e){} }
+        carregarEstoque().then(function(){renderEstoqueProdutos();if(_dashTab==='geral')renderDashGeral();}); }
       else toast('❌ '+((j&&j.erro)||'Ação não encontrada — reimplante o backend'));
     })
     .catch(function(){toast('❌ Erro de conexão');});
