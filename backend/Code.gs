@@ -1848,7 +1848,11 @@ function salvarPermissoes(permissoes){
    fiscal e o estoque de verdade ficava parado.
    Agora o produto do contrato é reduzido ao GRUPO (a 1ª palavra: SOJA, MILHO,
    SORGO — a mesma regra do painel do app) e a saída cai na linha da colheita
-   daquele grupo. */
+   daquele grupo.
+   Não há lista fixa de culturas. Entra na aba, sozinha:
+   - toda cultura que tiver recepção lançada (a cultura vem do talhão);
+   - todo produto com contrato ativo e carga expedida, mesmo sem recepção —
+     o que é vendido direto, como a laranja que sai do pomar. */
 function _normEst(v){
   var t=s(v);
   try{ t=t.normalize("NFD").replace(/[̀-ͯ]/g,""); }catch(e){}
@@ -1868,6 +1872,13 @@ function _anosSafra(v){
   return m ? m[1]+"/"+m[1] : "";
 }
 function _r2(x){ return Math.round(n(x)*100)/100; }
+/* Nome curto do produto de um contrato, para a linha de quem não tem colheita:
+   "HORTIFRUTIGRANJEIROS - LARANJA IN NATURA" → "LARANJA";
+   "FEIJAO CARIOCA EM GRAO KG PRODUTOR" → "FEIJAO". */
+function _curtoEst(v){
+  var p=_normEst(v), tr=p.indexOf(" - ");
+  return (tr>=0 ? p.substring(tr+3) : p).split(/[\s\-]/)[0] || _grupoEst(v);
+}
 
 function _montarEstoque(ss){
   // 1) ENTRADAS — recepções finalizadas, uma vez cada (id repetido não conta 2x)
@@ -1894,6 +1905,8 @@ function _montarEstoque(ss){
   }
 
   // 2) CONTRATOS — de que grupo e de que safra é cada um
+  var temColheita={};
+  ordem.forEach(function(k){ temColheita[linhas[k].grupo]=1; });
   var contr={}, listaC=[];
   var shC=ss.getSheetByName(ABA_CONTRATOS);
   if(shC&&shC.getLastRow()>1){
@@ -1903,9 +1916,13 @@ function _montarEstoque(ss){
       var stC=s(C[i][COL.STATUS-1]);
       if(stC==="Inativo"||stC==="Nao") continue;              // contrato apagado no app
       if(s(C[i][COL.UNIDADE-1]).toUpperCase().indexOf("CAB")===0) continue;   // gado não é estoque de grão
-      var prod=s(C[i][COL.PRODUTO-1]), g=_grupoEst(prod);
+      var prod=s(C[i][COL.PRODUTO-1]), g=_grupoEst(prod), curto=_curtoEst(prod);
       if(!g) continue;
-      var c={grupo:g,produto:prod,anos:_anosSafra(C[i][COL.SAFRA-1]),volSc:n(C[i][COL.VOL_TOTAL-1])/60,entSc:0};
+      /* "HORTIFRUTIGRANJEIROS - LARANJA IN NATURA" começa pela categoria, não
+         pelo produto. Se a colheita foi lançada como "Laranja", é o nome curto
+         que casa com ela. */
+      if(!temColheita[g] && temColheita[curto]) g=curto;
+      var c={grupo:g,curto:curto,produto:prod,anos:_anosSafra(C[i][COL.SAFRA-1]),volSc:n(C[i][COL.VOL_TOTAL-1])/60,entSc:0};
       contr[_ctKey(id)]=c; listaC.push(c);
     }
   }
@@ -1933,7 +1950,7 @@ function _montarEstoque(ss){
   ordem.forEach(function(k){ var L=linhas[k]; (porGrupo[L.grupo]=porGrupo[L.grupo]||[]).push(L); });
   Object.keys(vend).forEach(function(g){
     var rg=porGrupo[g];
-    if(!rg) return;                                  // vendido sem colheita lançada: ver nota no fim
+    if(!rg) return;                                  // vendido sem colheita lançada: linha própria, no fim
     rg.sort(function(a,b){ return a.anos<b.anos?-1:a.anos>b.anos?1:0; });      // safra mais antiga primeiro
     Object.keys(vend[g]).forEach(function(anos){
       var v=vend[g][anos];
@@ -1966,10 +1983,20 @@ function _montarEstoque(ss){
     if(jaComp[L.grupo]) return; jaComp[L.grupo]=1;
     comp[L.safra+"|"+L.cultura]={safra:L.safra,cultura:L.cultura,comprometido_sc:_r2(compG[L.grupo]||0)};
   });
-  /* Produto que só é vendido e não passa pela recepção (fruta que sai direto
-     do pomar) NÃO entra aqui: sem colheita lançada não há estoque para mostrar,
-     só uma linha de entrada 0 e saldo 0. O painel do app mostra esses produtos
-     por conta própria, a partir dos contratos. */
+  /* Produto que só é vendido e não passa pela recepção (a laranja, que sai
+     direto do pomar; ou uma cultura nova que ainda não teve recepção lançada):
+     não há colheita, mas há contrato ativo com carga expedida. Entra com
+     entrada 0 e o nome curto, uma linha por produto, depois das colhidas. */
+  var soVenda={}, ordemV=[];
+  listaC.forEach(function(c){
+    if(porGrupo[c.grupo] || !(c.entSc>0)) return;
+    if(soVenda[c.curto]===undefined){ soVenda[c.curto]=0; ordemV.push(c.curto); }
+    soVenda[c.curto]+=c.entSc;
+  });
+  ordemV.sort();
+  ordemV.forEach(function(nome){
+    saida.push({safra:"",cultura:_tituloEst(nome),grupo:nome,anos:"",ent:0,sai:soVenda[nome]});
+  });
   return {linhas:saida,comprometido:comp,recepcoes_desalinhadas:tortas};
 }
 
@@ -2066,7 +2093,8 @@ function recalcularVolumeContratos(){
 
 /* O app lê o estoque daqui. Vem da mesma conta que grava a aba, feita na hora
    — a aba é o espelho, não a fonte: se alguém mexer nela à mão, o app não
-   herda o erro. */
+   herda o erro. Linha sem safra (produto só de venda) não vai: o app monta
+   essas por conta própria, a partir dos contratos. */
 function listarEstoque(){
   var ss=SpreadsheetApp.openById(PLANILHA_ID);
   var est=_montarEstoque(ss), now=agora(), lista=[];
