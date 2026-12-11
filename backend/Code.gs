@@ -177,6 +177,9 @@ function doPost(e){
     if(d.acao==="listarContratos")    return resposta(listarContratos());
     if(d.acao==="delContrato")        return resposta(delContrato(d.num));
     if(d.acao==="liberarContrato")    return resposta(liberarContrato(d.id,d.liberado,d.por));
+    if(d.acao==="arquivarContrato")   return resposta(arquivarContrato(d.id,d.arquivar,d.por));
+    if(d.acao==="contratoSemNF")      return resposta(contratoSemNF(d.id,d.sem_nf,d.por));
+    if(d.acao==="ticketSemNF")        return resposta(ticketSemNF(d.ticket_id,d.valor,d.por));
     if(d.acao==="salvarFoto")         return resposta(salvarFoto(d.dados,"Fotos"));
     if(d.acao==="salvarRecepcao")     return resposta(salvarRecepcao(d.rec));
     if(d.acao==="listarRecepcoes")    return resposta(listarRecepcoes());
@@ -238,8 +241,12 @@ var COL = {
   BALANCA:21,
   WA_CLASSIFICADOR:22, WA_COMPRADOR:23, EMAIL_CLASSIFICADOR:24, EMAIL_COMPRADOR:25,
   STATUS:26, CRIADO_EM:27, OBS:28, DISP_LEGAL:29,
-  LIBERADO:30   // "Sim"/"Nao" — Adm libera o contrato para carregamento
+  LIBERADO:30,  // "Sim"/"Nao" — Adm libera o contrato para carregamento
+  SEM_NF:31     // "Sim" — venda sem nota fiscal: as cargas deste contrato não aguardam NF
 };
+// Aba Pesagem: 32 = Sem_NF ("Sim" sem nota · "Nao" exige nota mesmo em contrato sem nota · vazio = segue o contrato)
+//              33 = quem marcou e quando
+var PES_COL_SEM_NF = 32, PES_COL_SEM_NF_POR = 33;
 var NUM_COLS_CONTRATO = 29;
 
 // Monta linha completa de 28 colunas
@@ -292,7 +299,9 @@ function linhaParaContrato(r, idx){
     status:s(r[COL.STATUS-1]),
     criado_em:fmtDH(r[COL.CRIADO_EM-1]), obs:s(r[COL.OBS-1]),
     dispositivo_legal:s(r[COL.DISP_LEGAL-1]),
-    liberado:(s(r[COL.LIBERADO-1])==="Sim"), linha:idx
+    liberado:(s(r[COL.LIBERADO-1])==="Sim"),
+    sem_nf:(s(r[COL.SEM_NF-1])==="Sim"),
+    arquivado:(s(r[COL.STATUS-1])==="Arquivado"), linha:idx
   };
 }
 
@@ -327,6 +336,88 @@ function liberarContrato(id, liberado, por){
   }catch(e){return{ok:false,erro:e.message};}
 }
 
+// Garante que a aba tem a coluna (e o título dela) antes de gravar
+function _garantirColuna(aba,col,titulo){
+  if(aba.getMaxColumns()<col) aba.insertColumnsAfter(aba.getMaxColumns(), col-aba.getMaxColumns());
+  if(!s(aba.getRange(1,col).getValue()))
+    aba.getRange(1,col).setValue(titulo).setBackground("#1a3a6c").setFontColor("white").setFontWeight("bold");
+}
+function _linhaDoContrato(aba,id){
+  if(!aba||aba.getLastRow()<2) return -1;
+  var ids=aba.getRange(2,COL.ID,aba.getLastRow()-1,1).getValues();
+  for(var i=0;i<ids.length;i++) if(s(ids[i][0])===s(id)) return i+2;
+  return -1;
+}
+function _marcaObsContrato(aba,row,marca,por){
+  if(!s(por)) return;
+  var re=new RegExp("\\s*\\[("+marca+")\\..*?\\]","gi");
+  aba.getRange(row,COL.OBS).setValue(s(aba.getRange(row,COL.OBS).getValue()).replace(re,"")+
+    " ["+marca.split("|")[0]+". "+s(por)+" "+agora()+"]");
+}
+
+/* ── ARQUIVO DE CONTRATOS ───────────────────────────────────────
+   Contrato terminado sai da frente: o status vira "Arquivado" e as telas do
+   app o guardam numa seção recolhida. Nada é apagado — as cargas dele seguem
+   contando como vendidas no estoque, as notas continuam emitíveis pelo
+   ticket e o Adm pode trazer o contrato de volta.
+   Arquivar também BLOQUEIA o contrato para carregamento: contrato guardado
+   não pode aparecer para o operador escolher na balança. Ao desarquivar ele
+   volta bloqueado; liberar de novo é uma decisão à parte. */
+function arquivarContrato(id,arquivar,por){
+  try{
+    var aba=SpreadsheetApp.openById(PLANILHA_ID).getSheetByName(ABA_CONTRATOS);
+    var row=_linhaDoContrato(aba,id);
+    if(row<0) return{ok:false,erro:"Contrato não encontrado: "+id};
+    var arq=b(arquivar);
+    var atual=s(aba.getRange(row,COL.STATUS).getValue());
+    if(arq && (atual==="Inativo"||atual==="Nao")) return{ok:false,erro:"Contrato excluído não vai para o arquivo"};
+    aba.getRange(row,COL.STATUS).setValue(arq?"Arquivado":"Ativo");
+    if(arq){ _garantirColunaLiberado(aba); aba.getRange(row,COL.LIBERADO).setValue("Nao"); }
+    _marcaObsContrato(aba,row,arq?"arq|desarq":"desarq|arq",por);
+    return{ok:true,id:s(id),arquivado:arq};
+  }catch(e){return{ok:false,erro:e.message};}
+}
+
+/* ── VENDA SEM NOTA FISCAL ──────────────────────────────────────
+   Carga finalizada fica "aguardando NFA" até a nota sair. Venda que não vai
+   ter nota ficava nessa fila para sempre, misturada com as que faltam de
+   verdade. Dois jeitos de dizer que não haverá nota:
+   - no CONTRATO (coluna 31): todas as cargas dele deixam de aguardar NF;
+   - no TICKET (coluna 32 da aba Pesagem): "Sim" tira só aquela carga da
+     fila; "Nao" faz o contrário — exige nota de uma carga cujo contrato é
+     sem nota. Vazio segue o contrato.
+   É só uma marca: nada impede emitir a nota depois, e nota registrada vale
+   mais que a marca. */
+function contratoSemNF(id,semNF,por){
+  try{
+    var aba=SpreadsheetApp.openById(PLANILHA_ID).getSheetByName(ABA_CONTRATOS);
+    var row=_linhaDoContrato(aba,id);
+    if(row<0) return{ok:false,erro:"Contrato não encontrado: "+id};
+    _garantirColuna(aba,COL.SEM_NF,"Sem_NF");
+    aba.getRange(row,COL.SEM_NF).setValue(b(semNF)?"Sim":"");
+    _marcaObsContrato(aba,row,b(semNF)?"sem NF|com NF":"com NF|sem NF",por);
+    return{ok:true,id:s(id),sem_nf:b(semNF)};
+  }catch(e){return{ok:false,erro:e.message};}
+}
+function ticketSemNF(ticket_id,valor,por){
+  try{
+    var v=s(valor); if(v==="true") v="Sim";
+    if(v!=="Sim" && v!=="Nao") v="";
+    var sh=SpreadsheetApp.openById(PLANILHA_ID).getSheetByName("Pesagem");
+    if(!sh||sh.getLastRow()<2) return{ok:false,erro:"Sem pesagens"};
+    var ids=sh.getRange(2,1,sh.getLastRow()-1,1).getValues(), achou=false;
+    _garantirColuna(sh,PES_COL_SEM_NF,"Sem_NF");
+    _garantirColuna(sh,PES_COL_SEM_NF_POR,"Sem_NF_Por");
+    for(var i=0;i<ids.length;i++){
+      if(s(ids[i][0])!==s(ticket_id)) continue;      // sem break: pega também linha em dobro
+      sh.getRange(i+2,PES_COL_SEM_NF,1,2).setValues([[v, v?(s(por)+" "+agora()).trim():""]]);
+      achou=true;
+    }
+    if(!achou) return{ok:false,erro:"Ticket não encontrado: "+ticket_id};
+    return{ok:true,ticket_id:s(ticket_id),valor:v};
+  }catch(e){return{ok:false,erro:e.message};}
+}
+
 // ── Listar Contratos NFA ─────────────────────────────────────
 function listarContratosNFA(filtros){ return listarContratosUnico(filtros); }
 
@@ -358,7 +449,8 @@ function atualizarVolumeContratoNFA(contrato_id,sacas){
         var total=n(dados[i][COL.VOL_TOTAL-1]);
         var saldo=total-entregue;
         aba.getRange(i+1,COL.VOL_ENTREGUE,1,2).setValues([[entregue,saldo]]);
-        if(saldo<=0) aba.getRange(i+1,COL.STATUS).setValue("Encerrado");
+        // contrato já guardado no arquivo continua arquivado
+        if(saldo<=0 && s(dados[i][COL.STATUS-1])!=="Arquivado") aba.getRange(i+1,COL.STATUS).setValue("Encerrado");
         return{ok:true,entregue:entregue,saldo:saldo};
       }
     }
@@ -1601,13 +1693,26 @@ function listarPesagens(){
     }
   }
 
-  var nCols=Math.min(sh.getLastColumn(),31); // col 31 = Ordem de carregamento
+  // Contratos de venda SEM nota: as cargas deles não aguardam NF
+  var ctSemNF={};
+  var shCt=ss.getSheetByName(ABA_CONTRATOS);
+  if(shCt&&shCt.getLastRow()>1&&shCt.getLastColumn()>=COL.SEM_NF){
+    var ctR=shCt.getRange(2,1,shCt.getLastRow()-1,COL.SEM_NF).getValues();
+    for(var c1=0;c1<ctR.length;c1++)
+      if(s(ctR[c1][COL.SEM_NF-1])==="Sim") ctSemNF[_ctKey(ctR[c1][COL.ID-1])]=1;
+  }
+
+  var nCols=Math.min(sh.getLastColumn(),PES_COL_SEM_NF_POR); // 31 = ordem de carregamento · 32/33 = venda sem nota
   var dados=sh.getRange(2,1,sh.getLastRow()-1,nCols).getValues();
   var ordens=[];
   for(var i=0;i<dados.length;i++){
     var r=dados[i];if(!s(r[0]))continue;
     var st=s(r[17]);var sp=st.replace(/(Finalizado\s*[-—]\s*)+/gi,"").trim();
     var idTicket=s(r[0]);
+    // "Sim"/"Nao" no ticket manda; vazio segue o contrato
+    var semTk=s(r[PES_COL_SEM_NF-1]);
+    var semCt=!!ctSemNF[_ctKey(r[3])];
+    var semNF=semTk==="Sim" || (semTk!=="Nao" && semCt);
     ordens.push({
       id:idTicket,dataEntrada:fmtD(r[1]),horaEntrada:fmtH(r[2]),
       numOrdem:s(r[3]),placa:s(r[4]),motorista:s(r[5]),cpf:s(r[6]),
@@ -1634,7 +1739,11 @@ function listarPesagens(){
       nfa_qtd:ticketsComNFA[idTicket]?ticketsComNFA[idTicket].qtd:0,          // quantas NFAs o ticket já tem
       nfa_autorizada:(r[27]?s(r[27])==="Sim":false),                          // [NFA-AUTORIZACAO] col 28
       nfa_autorizada_por:(r[28]?s(r[28]):""),                                  // [NFA-AUTORIZACAO] col 29
-      ordem_url:(r[30]?s(r[30]):"")                                            // col 31 — ordem de carregamento anexada pelo Adm
+      ordem_url:(r[30]?s(r[30]):""),                                           // col 31 — ordem de carregamento anexada pelo Adm
+      sem_nf:semNF,                                                            // venda sem nota: não aguarda NF
+      sem_nf_origem:semNF?(semTk==="Sim"?"ticket":"contrato"):"",
+      sem_nf_ticket:semTk,                                                     // o que está marcado no próprio ticket
+      sem_nf_por:(semTk?s(r[PES_COL_SEM_NF_POR-1]):"")
     });
   }
   return{ok:true,ordens:ordens};
@@ -1663,7 +1772,7 @@ function listarContratos(){
   var contratos=u.contratos.filter(function(c){return c.status!=="Inativo"&&c.status!=="Nao";})
     .map(function(c){
       return {n:c.id, d:c.criado_em, p:c.produto, safra:c.safra, vol:c.volume_total,
-        o:c.obs, bal:c.balanca||1, lib:!!c.liberado,
+        o:c.obs, bal:c.balanca||1, lib:!!c.liberado, arq:!!c.arquivado, semNF:!!c.sem_nf,
         waClas:c.wa_classificador||"", waComp:c.wa_comprador||"",
         emClas:c.email_classificador||"", emComp:c.email_comprador||""};
     });
@@ -1922,7 +2031,8 @@ function _montarEstoque(ss){
          pelo produto. Se a colheita foi lançada como "Laranja", é o nome curto
          que casa com ela. */
       if(!temColheita[g] && temColheita[curto]) g=curto;
-      var c={grupo:g,curto:curto,produto:prod,anos:_anosSafra(C[i][COL.SAFRA-1]),volSc:n(C[i][COL.VOL_TOTAL-1])/60,entSc:0};
+      var c={grupo:g,curto:curto,produto:prod,anos:_anosSafra(C[i][COL.SAFRA-1]),volSc:n(C[i][COL.VOL_TOTAL-1])/60,entSc:0,
+             arq:(stC==="Arquivado")};
       contr[_ctKey(id)]=c; listaC.push(c);
     }
   }
@@ -1972,7 +2082,8 @@ function _montarEstoque(ss){
 
   // 5) COMPROMETIDO — o que os contratos ainda têm a entregar, por grupo
   var compG={};
-  listaC.forEach(function(c){ compG[c.grupo]=(compG[c.grupo]||0)+Math.max(0,c.volSc-c.entSc); });
+  // contrato arquivado está encerrado: o que sobrou dele não vai mais ser entregue
+  listaC.forEach(function(c){ if(c.arq) return; compG[c.grupo]=(compG[c.grupo]||0)+Math.max(0,c.volSc-c.entSc); });
 
   var saida=ordem.map(function(k){ return linhas[k]; });
   saida.sort(function(a,b){
@@ -2197,7 +2308,7 @@ function configurarPlanilha(){
   function cab(sh,cols,c){sh.getRange(1,1,1,cols.length).setValues([cols]).setBackground(c||cor).setFontColor("#fff").setFontWeight("bold");sh.setFrozenRows(1);}
   var shP=ss.getSheetByName("Pesagem")||ss.insertSheet("Pesagem");
   // [NFA-AUTORIZACAO] colunas 28-30 acrescentadas ao fim
-  cab(shP,["ID","Data","Hora","Num_Ordem","Placa","Motorista","CPF","Eixo_Diant","Eixos_S","Eixos_D","Eixos_T","Total_Eixos","Formula_Eixos","PBT_Max_t","Tara_t","Bruto_t","Carga_t","Status","Funcionario","Obs","DataHora_Fim","Assinatura","Municipio","Estado","Longo","Transp_CNPJ","Transp_Nome","NFA_Autorizada","NFA_Autorizada_Por","NFA_Autorizada_Em","Ordem_Carregamento"]);
+  cab(shP,["ID","Data","Hora","Num_Ordem","Placa","Motorista","CPF","Eixo_Diant","Eixos_S","Eixos_D","Eixos_T","Total_Eixos","Formula_Eixos","PBT_Max_t","Tara_t","Bruto_t","Carga_t","Status","Funcionario","Obs","DataHora_Fim","Assinatura","Municipio","Estado","Longo","Transp_CNPJ","Transp_Nome","NFA_Autorizada","NFA_Autorizada_Por","NFA_Autorizada_Em","Ordem_Carregamento","Sem_NF","Sem_NF_Por"]);
   criarAbaContratos(ss); // aba única Contratos (completo)
   var shR=ss.getSheetByName("Recepcao")||ss.insertSheet("Recepcao");
   cab(shR,["ID","Data","Hora","Safra","Talhao_Cod","Talhao_Nome","Cultura","Variedade","Placa","Motorista","CPF","Tipo_Caminhao","Balanca","Tara_t","Bruto_t","Umidade_pct","Impureza_pct","Desc_Umidade_kg","Desc_Impureza_kg","Peso_Liquido_kg","Sacas","sc_ha","Status","Funcionario","DataHora_Fim","Obs"]);

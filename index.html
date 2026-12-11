@@ -967,6 +967,13 @@ body.dark .card{background:#1a2d22}
              width:100%;padding:13px;border-radius:10px;font-size:14px;font-weight:600;cursor:pointer">
       📄 Emitir NFA
     </button>
+    <!-- Venda sem nota: tira a carga da fila "Aguardando NFA" (só admin) -->
+    <div id="tk-sem-nf-info" style="display:none;margin-top:4px;background:#eceff1;color:#455a64;border-radius:10px;padding:9px 12px;font-size:12px;text-align:center"></div>
+    <button id="btn-sem-nf" onclick="alternarSemNF()"
+      style="margin-top:4px;display:none;background:#fff;color:#455a64;border:1.5px solid #b0bec5;
+             width:100%;padding:11px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer">
+      🚫 Venda sem nota
+    </button>
     <!-- Botão Autorizar NFA (admin, no celular) -->
     <button id="btn-autorizar-nfa"
       style="margin-top:4px;display:none;background:#1a6c3c;color:white;border:none;
@@ -1608,7 +1615,7 @@ const SHEETS_URL = "https://script.google.com/macros/s/AKfycbwphW8C1gHcsb1YKPAGm
    o que viaja nelas é que deixou de ser um segredo compartilhado. */
 let TOKEN = '';
 const SESS_KEY = 'psess-v2';
-const APP_VER    = "v204"; // versão exibida no Diagnóstico (acompanha o cache do SW)
+const APP_VER    = "v205"; // versão exibida no Diagnóstico (acompanha o cache do SW)
 const SYNC_TAG   = "fav-sync-pendentes";
 
 /* ══ INDEXEDDB — fila compartilhada com o Service Worker ══════ */
@@ -2544,7 +2551,8 @@ function _estoqueLocal(){
     var volSc=_volKgContrato(ct)/60;                     // volume do contrato em kg → sacas
     var entSc=_entregueContrato(ct.n)/60;                // expedido em sacas (tickets finalizados)
     vendGrupo[g]=(vendGrupo[g]||0)+entSc;                // VENDIDO = expedido real
-    compGrupo[g]=(compGrupo[g]||0)+Math.max(0,volSc-entSc); // COMPROMETIDO = falta entregar
+    // contrato arquivado está encerrado: o que sobrou dele não vai mais ser entregue
+    compGrupo[g]=(compGrupo[g]||0)+(_ehArquivado(ct)?0:Math.max(0,volSc-entSc)); // COMPROMETIDO = falta entregar
     // Nome curto p/ o painel: o contrato guarda o nome do SEFAZ inteiro
     // ("LARANJA KG PRODUTOR/EXTRATOR"), que não cabe e não ajuda ninguém.
     if(!nomeGrupo[g]) nomeGrupo[g]=g.charAt(0)+g.slice(1).toLowerCase();
@@ -2775,18 +2783,23 @@ function _nfPorContrato(){
     const kg=Math.round((parseFloat(o.cargaLiquida)||0)*1000);
     if(kg<=0) return;
     const ct=String(o.numOrdem||'').trim()||'— sem contrato —';
-    if(!map[ct]) map[ct]={ct:ct,expKg:0,nfKg:0,cargas:0,pend:0};
+    if(!map[ct]) map[ct]={ct:ct,expKg:0,nfKg:0,semKg:0,cargas:0,pend:0};
     const nfKg=Math.min(kg,_kgNFAemitidos(o));
     map[ct].expKg+=kg; map[ct].nfKg+=nfKg; map[ct].cargas++;
-    if(kg-nfKg>=NFA_TOL_KG) map[ct].pend++;
+    // venda sem nota: o que não tem NF não está "faltando", só não vai ter
+    if(_semNF(o)) map[ct].semKg+=kg-nfKg;
+    else if(kg-nfKg>=NFA_TOL_KG) map[ct].pend++;
   });
   return Object.values(map).map(r=>{
     const c=(contratosCloud||[]).find(x=>_mesmoContrato(x.n,r.ct));
     r.produto=c?(c.p||''):''; r.volKg=_volKgContrato(c);
-    r.faltaKg=Math.max(0,r.expKg-r.nfKg);
+    r.faltaKg=Math.max(0,r.expKg-r.nfKg-r.semKg);
     if(r.faltaKg<NFA_TOL_KG) r.faltaKg=0;
+    r.arq=_ehArquivado(c);
     return r;
-  }).sort((a,b)=> b.faltaKg-a.faltaKg || b.expKg-a.expKg);
+  // contrato arquivado só continua aqui enquanto tiver nota por emitir
+  }).filter(r=>!r.arq || r.faltaKg>0)
+    .sort((a,b)=> b.faltaKg-a.faltaKg || b.expKg-a.expKg);
 }
 function renderGcNFContratos(){
   const el=document.getElementById('gc-nf-ct'); if(!el) return;
@@ -2801,16 +2814,17 @@ function renderGcNFContratos(){
       <div style="color:var(--ink3);font-size:9px;line-height:1.1;margin-top:1px">${lbl}</div>
     </div>`;
   const todoGrao=lista.every(r=>!r.produto||_ehSacaProd(r.produto));
-  let tE=0,tN=0,tF=0,tP=0;
+  let tE=0,tN=0,tF=0,tP=0,tS=0;
   let html=lista.map(r=>{
     const emSc=!r.produto||_ehSacaProd(r.produto);
-    tE+=r.expKg; tN+=r.nfKg; tF+=r.faltaKg; tP+=r.pend;
+    tE+=r.expKg; tN+=r.nfKg; tF+=r.faltaKg; tP+=r.pend; tS+=r.semKg;
     const pct=r.expKg>0?Math.min(100,Math.round(r.nfKg/r.expKg*100)):0;
     const okTudo=r.faltaKg===0;
+    const soSem=okTudo && r.semKg>0 && r.nfKg===0;      // contrato inteiro sem nota
     return `<div style="margin-bottom:14px;padding-bottom:12px;border-bottom:.5px solid var(--brd)">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
         <span style="font-weight:800;font-size:14px">🧾 ${r.ct}${r.produto?' <span style="font-weight:400;color:var(--ink3);font-size:10px">· '+r.produto+'</span>':''}</span>
-        <span style="font-size:11px;color:${okTudo?'#1a6c3c':'#a15c00'};font-weight:700">${okTudo?'✅ tudo com NF':'⚠️ '+r.pend+' carga'+(r.pend>1?'s':'')+' sem NF'}</span>
+        <span style="font-size:11px;color:${soSem?'#546e7a':okTudo?'#1a6c3c':'#a15c00'};font-weight:700">${soSem?'🚫 venda sem nota':okTudo?(r.semKg>0?'✅ nada aguardando NF':'✅ tudo com NF'):'⚠️ '+r.pend+' carga'+(r.pend>1?'s':'')+' sem NF'}</span>
       </div>
       <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:5px;text-align:center">
         ${bx('Expedido',r.expKg,'var(--g1)','var(--g3)',emSc)}
@@ -2819,14 +2833,14 @@ function renderGcNFContratos(){
       </div>
       <div style="background:var(--brd);border-radius:4px;height:6px;overflow:hidden;margin-top:7px"><div style="height:100%;width:${pct}%;background:#1a5c9e;border-radius:4px" title="${pct}% com NF"></div></div>
       <div style="font-size:10px;color:var(--ink3);margin-top:4px;display:flex;justify-content:space-between">
-        <span>${r.cargas} carga${r.cargas>1?'s':''} · ${pct}% com NF</span>
+        <span>${r.cargas} carga${r.cargas>1?'s':''} · ${pct}% com NF${r.semKg>0?' · 🚫 '+fkg(r.semKg)+' kg sem nota':''}</span>
         <span>${r.volKg>0?'Contrato: '+fkg(r.volKg)+' kg'+(emSc?' ('+fsc(r.volKg)+' sc)':''):''}</span>
       </div>
     </div>`;
   }).join('');
   html+=`<div style="background:${tF>0?'#fdeaea':'var(--g3)'};border-radius:9px;padding:10px 12px;text-align:center">
-    <div style="font-size:11px;color:var(--ink2)">Total expedido <b>${fkg(tE)} kg</b>${todoGrao?' ('+fsc(tE)+' sc)':''} · com NF <b style="color:#1a5c9e">${fkg(tN)} kg</b>${todoGrao?' ('+fsc(tN)+' sc)':''}</div>
-    <div style="font-size:14px;font-weight:800;color:${tF>0?'#c0392b':'#1a6c3c'};margin-top:3px">${tF>0?'Falta emitir NF: '+fkg(tF)+' kg'+(todoGrao?' ('+fsc(tF)+' sc)':'')+' · '+tP+' carga'+(tP>1?'s':''):'✅ Todo o expedido já tem NF'}</div>
+    <div style="font-size:11px;color:var(--ink2)">Total expedido <b>${fkg(tE)} kg</b>${todoGrao?' ('+fsc(tE)+' sc)':''} · com NF <b style="color:#1a5c9e">${fkg(tN)} kg</b>${todoGrao?' ('+fsc(tN)+' sc)':''}${tS>0?' · sem nota <b style="color:#546e7a">'+fkg(tS)+' kg</b>':''}</div>
+    <div style="font-size:14px;font-weight:800;color:${tF>0?'#c0392b':'#1a6c3c'};margin-top:3px">${tF>0?'Falta emitir NF: '+fkg(tF)+' kg'+(todoGrao?' ('+fsc(tF)+' sc)':'')+' · '+tP+' carga'+(tP>1?'s':''):(tS>0?'✅ Nenhuma carga aguardando NF':'✅ Todo o expedido já tem NF')}</div>
   </div>`;
   const temServ=(cloud||[]).some(o=>o.nfa_sacas!=null);
   if(!temServ) html+='<div style="font-size:9px;color:var(--ink3);margin-top:8px;text-align:center">Kg de NF deste aparelho · publique a versão nova do backend para somar as NFAs de todos os aparelhos</div>';
@@ -2997,6 +3011,8 @@ function renderDashContratos(todos){
   const el=document.getElementById('dash-contratos');
   if(!el) return;
   if(!contratosCloud.length){el.innerHTML='<p style="color:var(--ink3)">Nenhum contrato cadastrado.</p>';return;}
+  const nArqDash=contratosCloud.filter(_ehArquivado).length;
+  if(nArqDash===contratosCloud.length){el.innerHTML='<p style="color:var(--ink3)">Nenhum contrato em andamento · '+nArqDash+' no arquivo.</p>';return;}
   const fkg=v=>Math.round(v||0).toLocaleString('pt-BR');
   // Saca só faz sentido em grão: contrato de fruta (laranja) mostra só o kg
   const emSc=p=>!p||_ehSacaProd(p);
@@ -3007,6 +3023,7 @@ function renderDashContratos(todos){
      Milho Safrinha ficam no mesmo bloco. */
   const grupos={};
   contratosCloud.forEach(ct=>{
+    if(_ehArquivado(ct)) return;                       // encerrado: fica só no arquivo
     const g=_grupoKey(ct.p)||'—';
     if(!grupos[g]) grupos[g]={nome:(g==='—'?'Sem produto':g.charAt(0)+g.slice(1).toLowerCase()), produto:ct.p, falta:0, itens:[]};
     const vol=_volKgContrato(ct);
@@ -3173,7 +3190,7 @@ function _saldoPorContrato(){
   var m={};
   (contratosCloud||[]).forEach(function(ct){
     var k=_ctKey(ct.n); if(!k) return;
-    m[k]={nome:ct.n, vol:_volKgContrato(ct), ent:0, falta:0, temVol:false};
+    m[k]={nome:ct.n, vol:(_ehArquivado(ct)?0:_volKgContrato(ct)), ent:0, falta:0, temVol:false};   // arquivado: nada a carregar
   });
   (cloud||[]).forEach(function(o){
     var k=_ctKey(o.numOrdem||''); if(!k||!m[k]) return;
@@ -3471,8 +3488,9 @@ function abrirSelContrato(){
 /* Contratos que o operador pode usar no registro da pesagem: só os LIBERADOS
    pelo Adm. O Adm continua vendo todos (com o selo de bloqueado). */
 function _contratosDisponiveis(ocs){
-  if(usr && usr.nivel==='admin') return ocs||[];
-  var lista=ocs||[];
+  // contrato arquivado não é opção para ninguém, nem para o Adm
+  var lista=(ocs||[]).filter(function(o){ return !_ehArquivado(o); });
+  if(usr && usr.nivel==='admin') return lista;
   // Backend antigo (sem a coluna Liberado) ou cache velho: não filtra, senão o
   // operador ficaria sem nenhum contrato para escolher.
   if(!lista.some(function(o){ return o.lib!==undefined; })) return lista;
@@ -4212,8 +4230,25 @@ function rContratosNFA(){
   favPreencherGrupos();          // inclui os grupos que o Adm criou (ex.: LARANJA)
   var adm=!!(usr && usr.nivel==='admin');
   if(!contratosNFA.length){el.innerHTML='<div style="text-align:center;color:var(--ink3);padding:14px">Nenhum contrato NFA.<br>Cadastre acima ou toque ☁️ para carregar.</div>';return;}
-  el.innerHTML=contratosNFA.map(function(c,i){
+  var nArq=0, arquivados='';
+  var ativos=contratosNFA.map(function(c,i){
     var cor=c.status==='Ativo'?'var(--g1)':'var(--ink3)';
+    var idq=String(c.id).replace(/'/g,"\\'");
+    if(_ehArquivado(c)){
+      nArq++;
+      arquivados+='<div style="border:1.5px solid var(--brd);border-radius:var(--r2px);padding:10px 13px;margin-bottom:8px;opacity:.85">'+
+        '<div style="display:flex;justify-content:space-between;align-items:center">'+
+        '<div style="font-weight:700;font-size:14px">'+c.id+'</div>'+
+        '<span style="font-size:11px;font-weight:700;color:var(--ink3)">📁 Arquivado</span></div>'+
+        '<div style="font-size:12px;color:var(--ink2);margin-top:3px">'+c.emitente+' → '+c.destinatario_nome+'</div>'+
+        '<div style="font-size:11px;color:var(--ink3);margin-top:2px">'+(c.produto||'')+' · Entregue: '+Number(c.volume_entregue||0).toLocaleString('pt-BR')+' de '+Number(c.volume_total||0).toLocaleString('pt-BR')+' kg'+(c.sem_nf?' · 🚫 sem nota':'')+'</div>'+
+        (adm ? '<div style="display:flex;gap:6px;margin-top:8px">'+
+          '<button onclick="alternarArquivoContrato(\''+idq+'\')" class="btn btns" style="flex:1;margin:0;padding:8px;font-size:12px">↩️ Tirar do arquivo</button>'+
+          '<button onclick="abrirEditarContrato('+i+')" class="btn btns" style="flex:1;margin:0;padding:8px;font-size:12px">✏️ Editar</button></div>' : '')+
+        '</div>';
+      return '';
+    }
+    var cumprido=Number(c.volume_total||0)>0 && Number(c.saldo||0)<=0;
     return '<div style="border:1.5px solid var(--brd);border-radius:var(--r2px);padding:11px 13px;margin-bottom:8px">'+
       '<div style="display:flex;justify-content:space-between;align-items:center">'+
       '<div style="font-weight:700;font-size:14px">'+c.id+'</div>'+
@@ -4221,6 +4256,7 @@ function rContratosNFA(){
       '<div style="font-size:12px;color:var(--ink2);margin-top:3px">'+c.emitente+' → '+c.destinatario_nome+'</div>'+
       '<div style="font-size:11px;color:var(--ink3);margin-top:2px">'+(c.produto||'')+' · R$ '+Number(c.valor_unitario||0).toFixed(4)+'/'+(c.unidade||'KG')+
       ' · Saldo: '+Number(c.saldo||0).toLocaleString('pt-BR')+'</div>'+
+      (c.sem_nf?'<div style="font-size:11px;font-weight:700;color:#546e7a;margin-top:3px">🚫 Venda sem nota fiscal — as cargas não aguardam NF</div>':'')+
       // Liberação para carregamento — o operador só vê os contratos liberados
       (adm
         ? '<button onclick="toggleLiberaContrato(\''+String(c.id).replace(/'/g,"\\'")+'\')" style="width:100%;margin-top:9px;padding:9px;border:none;border-radius:9px;font-size:12px;font-weight:700;cursor:pointer;font-family:\'Inter\',sans-serif;'+
@@ -4228,9 +4264,12 @@ function rContratosNFA(){
           (c.liberado?'🔓 Liberado para carregamento — toque para bloquear':'🔒 Bloqueado — toque para liberar')+'</button>'
         : '<div style="margin-top:8px;font-size:11px;font-weight:700;color:'+(c.liberado?'var(--g1)':'var(--a1)')+'">'+
           (c.liberado?'🔓 Liberado para carregamento':'🔒 Bloqueado')+'</div>')+
+      (adm ? _htmlAcoesContrato(c.id,!!c.sem_nf,cumprido) : '')+
       (adm ? '<button onclick="abrirEditarContrato('+i+')" class="btn btns" style="margin-top:7px;padding:8px;font-size:12px">✏️ Editar contrato</button>' : '')+
       '</div>';
   }).join('');
+  if(!ativos) ativos='<div style="text-align:center;color:var(--ink3);padding:14px">Nenhum contrato em andamento.</div>';
+  el.innerHTML=ativos+_htmlArquivo(el,'nc',nArq,arquivados);
 }
 
 /* ══ EDIÇÃO COMPLETA DE CONTRATO (Admin) ═══════════════════════ */
@@ -4279,7 +4318,7 @@ function abrirEditarContrato(idx){
       _htmlCamposNota('ec-cp-',infoPartes.campos,infoPartes.ctEmpresa)+
       '<div class="f"><label>Texto fiscal adicional (opcional na emissão)</label><textarea id="ec-info2" rows="3" style="width:100%;padding:10px 13px;border:1.5px solid var(--brd);border-radius:var(--r2px);font-size:13px;font-family:\'Inter\',sans-serif;color:var(--ink);background:var(--card);resize:vertical">'+String(infoPartes.extra||'').replace(/</g,'&lt;')+'</textarea></div>'+
       '<div class="f"><label>Obs</label><input id="ec-obs" value="'+esc(c.obs)+'"></div>'+
-      '<div class="f"><label>Status</label><select id="ec-status" style="'+selSty+'">'+opt(['Ativo','Inativo'],c.status||'Ativo')+'</select></div>'+
+      '<div class="f"><label>Status</label><select id="ec-status" style="'+selSty+'">'+opt(['Ativo','Inativo'].concat(c.status==='Arquivado'?['Arquivado']:[]),c.status||'Ativo')+'</select></div>'+
       '<button class="btn btnp" onclick="salvarEditarContrato('+idx+')">💾 Salvar alterações</button>'+
       '<button class="btn btns" onclick="this.closest(\'#pg-edit-ctr\').remove()" style="margin-top:6px">Cancelar</button>'+
     '</div></div>';
@@ -5744,7 +5783,7 @@ function rHist(){
   // filtro de status
   if(filAtivo==='hj') ls=ls.filter(o=>o.dataEntrada===hj);
   else if(filAtivo==='ag') ls=ls.filter(o=>(o.status||'').toLowerCase().includes('aguardando'));
-  else if(filAtivo==='nfa-ag') ls=ls.filter(o=>(o.status||'').includes('Finalizado')&&!o.nfa_emitida);
+  else if(filAtivo==='nfa-ag') ls=ls.filter(o=>(o.status||'').includes('Finalizado')&&!o.nfa_emitida&&!_semNF(o));
   else if(filAtivo==='nfa-ok') ls=ls.filter(o=>o.nfa_emitida);
   else if(filAtivo==='ok') ls=ls.filter(o=>(o.statusPeso||'').includes('CONFORME'));
   else if(filAtivo==='er') ls=ls.filter(o=>(o.statusPeso||'').includes('EXCEDIDO'));
@@ -5807,7 +5846,9 @@ function rHist(){
         <span class="obg ${bg}">${st}</span>
         ${(o.status||'').includes('Finalizado') ? (o.nfa_emitida
           ? `<span class="obg" style="background:#d4edda;color:#155724">✅ NFA ${o.nfa_numero||'emitida'}</span>`
-          : `<span class="obg" style="background:#fff3cd;color:#856404">⏳ Aguardando NFA</span>`) : ''}
+          : (_semNF(o)
+              ? `<span class="obg" style="background:#eceff1;color:#546e7a">🚫 Sem nota</span>`
+              : `<span class="obg" style="background:#fff3cd;color:#856404">⏳ Aguardando NFA</span>`)) : ''}
       </div>
     </div>`;
   }).join('');
@@ -7203,6 +7244,7 @@ function pdfHistorico(){
   const fin=ls.filter(o=>(o.status||'').includes('Finalizado'));
   const kgTot=fin.reduce((s,o)=>s+parseFloat(o.cargaLiquida||0)*1000,0);
   const comNF=fin.filter(o=>o.nfa_emitida).length;
+  const semNota=fin.filter(o=>_semNF(o)).length;
   const emp=nomeEmpresa(ls[0]||{});
   const agora=new Date().toLocaleDateString('pt-BR')+' '+new Date().toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'});
   const nkg=v=>Math.round(v||0).toLocaleString('pt-BR');
@@ -7271,7 +7313,7 @@ function pdfHistorico(){
       <td>${(o.motorista||'—').substring(0,26)}</td>
       <td style="font-family:monospace">${o.numOrdem||'—'}</td>
       <td style="text-align:right;font-weight:700;color:#1a5c45;font-family:monospace">${fim?nkg((o.cargaLiquida||0)*1000):'—'}</td>
-      <td style="text-align:center;font-family:monospace">${o.nfa_numero||(o.nfa_emitida?'sim':'—')}</td>
+      <td style="text-align:center;font-family:monospace">${o.nfa_numero||(o.nfa_emitida?'sim':(_semNF(o)?'sem nota':'—'))}</td>
       <td style="text-align:center">${!fim?'⏳':((o.statusPeso||'').includes('EXCEDIDO')?'🚨':(o.statusPeso||'').includes('ATEN')?'⚠️':'✅')}</td>
     </tr>`;
   }).join('');
@@ -7299,7 +7341,7 @@ function pdfHistorico(){
       </div>
       <div style="background:#f4faf4;border:1px solid #c8e6c9;border-radius:7px;padding:8px 10px">
         <div style="font-size:9px;color:#666;text-transform:uppercase">Com NF</div>
-        <div style="font-size:15px;font-weight:800;color:#1a5c45">${comNF}<span style="font-size:10px;color:#888"> / ${fin.length}</span></div>
+        <div style="font-size:15px;font-weight:800;color:#1a5c45">${comNF}<span style="font-size:10px;color:#888"> / ${fin.length}${semNota?' · '+semNota+' sem nota':''}</span></div>
       </div>
     </div>
     ${blocoContratos}
@@ -9467,6 +9509,110 @@ try{ window.postMessage({__FAV_EXT_PING__:true},'*'); }catch(e){}
 // Extensão de emissão disponível? (verdadeiro no PC do escritório com a extensão)
 function extNFADisponivel(){ return typeof chrome!=='undefined' && !!chrome.runtime && !!getNFAExtId(); }
 
+/* Marca/desmarca a carga como venda sem nota. No ticket o valor tem três
+   estados: 'Sim' (sem nota), 'Nao' (vai ter nota, mesmo que o contrato seja
+   sem nota) e '' (segue o contrato). */
+function alternarSemNF(){
+  const o=atual; if(!o) return;
+  if(!(usr && usr.nivel==='admin')){ toast('🔒 Só o administrador marca venda sem nota'); return; }
+  if(!SHEETS_URL||!navigator.onLine){ toast('📵 Sem conexão — a marca precisa de internet'); return; }
+  const sem=_semNF(o), ctSem=_contratoSemNF(o.numOrdem);
+  const valor = !sem ? 'Sim' : (ctSem ? 'Nao' : '');
+  if(!sem && !confirm('Marcar a carga '+(o.placa||'')+' como VENDA SEM NOTA?\n\nEla sai da fila "Aguardando NFA". Dá para desfazer depois.')) return;
+  const antes={sem_nf:o.sem_nf, sem_nf_origem:o.sem_nf_origem, sem_nf_ticket:o.sem_nf_ticket, sem_nf_por:o.sem_nf_por};
+  const aplicar=(c)=>{ [o,(cloud||[]).find(x=>x.id===o.id),(DB.ordens||[]).find(x=>x.id===o.id)].forEach(t=>{ if(t) Object.assign(t,c); });
+    try{ saveDB(); }catch(e){} atualizarBotoesNFA(o); try{ updHome(); }catch(e){} };
+  aplicar({sem_nf:valor==='Sim', sem_nf_origem:valor==='Sim'?'ticket':'', sem_nf_ticket:valor, sem_nf_por:valor?((usr&&usr.nome)||''):''});
+  fetch(SHEETS_URL,{method:'POST',headers:{'Content-Type':'text/plain'},
+    body:JSON.stringify({acao:'ticketSemNF',ticket_id:o.id,valor:valor,por:(usr&&usr.nome)||'',token:TOKEN})})
+    .then(r=>r.json())
+    .then(j=>{
+      if(_sessaoRecusada(j)) return;
+      if(j&&j.ok){ toast(valor==='Sim'?'🚫 Marcada como venda sem nota':'↩️ Voltou a aguardar NF');
+        try{ addLog((valor==='Sim'?'🚫 Venda sem nota: ':'↩️ Volta a aguardar NF: ')+(o.placa||o.id),'ok'); }catch(e){} }
+      else { aplicar(antes); toast('❌ '+((j&&j.erro)||'ação não encontrada — publique a versão nova do backend')); }
+    })
+    .catch(()=>{ aplicar(antes); toast('❌ Erro de conexão'); });
+}
+
+/* ══ CONTRATO: venda sem nota · arquivo ════════════════════════════════
+   O mesmo contrato vive em duas listas (contratosNFA e contratosCloud), como
+   na liberação; as duas são atualizadas juntas. */
+function _estadoContrato(id){
+  var a=(contratosNFA||[]).find(function(x){return String(x.id)===String(id);});
+  var b=(contratosCloud||[]).find(function(x){return String(x.n)===String(id);});
+  return { arq:_ehArquivado(a)||_ehArquivado(b), semNF:a&&a.sem_nf!==undefined?!!a.sem_nf:!!(b&&b.semNF) };
+}
+function _marcarContrato(id,campos){
+  (contratosNFA||[]).forEach(function(c){ if(String(c.id)!==String(id)) return;
+    if(campos.semNF!==undefined) c.sem_nf=campos.semNF;
+    if(campos.arq!==undefined){ c.arquivado=campos.arq; c.status=campos.arq?'Arquivado':'Ativo'; if(campos.arq) c.liberado=false; } });
+  (contratosCloud||[]).forEach(function(o){ if(String(o.n)!==String(id)) return;
+    if(campos.semNF!==undefined) o.semNF=campos.semNF;
+    if(campos.arq!==undefined){ o.arq=campos.arq; if(campos.arq) o.lib=false; } });
+  // as cargas do contrato acompanham a marca, menos as que têm marca própria
+  if(campos.semNF!==undefined) (cloud||[]).forEach(function(t){
+    if(!_mesmoContrato(t.numOrdem,id) || t.sem_nf_ticket==='Sim' || t.sem_nf_ticket==='Nao') return;
+    t.sem_nf=campos.semNF; t.sem_nf_origem=campos.semNF?'contrato':''; });
+  try{ salvarContratosLocal(); }catch(e){}
+  try{ rContratosNFA(); }catch(e){}
+  try{ rOC(); }catch(e){}
+  try{ updHome(); }catch(e){}
+}
+function _acaoContrato(id,acao,corpo,campos,desfazer,okMsg){
+  if(!(usr && usr.nivel==='admin')){ toast('🔒 Só o administrador'); return; }
+  if(!SHEETS_URL||!navigator.onLine){ toast('📵 Sem conexão — precisa de internet'); return; }
+  _marcarContrato(id,campos);                       // resposta imediata na tela
+  fetch(SHEETS_URL,{method:'POST',headers:{'Content-Type':'text/plain'},
+    body:JSON.stringify(Object.assign({acao:acao,id:id,por:(usr&&usr.nome)||'',token:TOKEN},corpo))})
+    .then(function(r){return r.json();})
+    .then(function(j){
+      if(_sessaoRecusada(j)) return;
+      if(j&&j.ok){ toast(okMsg); try{ addLog(okMsg+' — '+id,'ok'); }catch(e){} }
+      else { _marcarContrato(id,desfazer); toast('❌ '+((j&&j.erro)||'ação não encontrada — publique a versão nova do backend')); }
+    })
+    .catch(function(){ _marcarContrato(id,desfazer); toast('❌ Erro de conexão'); });
+}
+function alternarSemNFContrato(id){
+  var novo=!_estadoContrato(id).semNF;
+  if(novo && !confirm('Marcar o contrato '+id+' como VENDA SEM NOTA?\n\nAs cargas dele deixam de aparecer como "Aguardando NFA". Dá para desfazer.')) return;
+  _acaoContrato(id,'contratoSemNF',{sem_nf:novo},{semNF:novo},{semNF:!novo},
+    novo?'🚫 Contrato marcado como venda sem nota':'🧾 Contrato voltou a exigir nota');
+}
+function alternarArquivoContrato(id){
+  var novo=!_estadoContrato(id).arq;
+  if(novo){
+    var ct=(contratosCloud||[]).find(function(x){return String(x.n)===String(id);});
+    var v=ct?_volumesContrato(ct):null;
+    var noPatio=(cloud||[]).filter(function(o){ return _mesmoContrato(o.numOrdem,id) && String(o.status||'').indexOf('Aguardando')>=0; }).length;
+    var aviso='';
+    if(noPatio) aviso+='\n⚠️ Há '+noPatio+' caminhão(ões) deste contrato ainda carregando.';
+    if(v && v.saldoKg>0) aviso+='\n⚠️ Ainda faltam '+v.fmt(v.saldoKg)+' para completar o contrato.';
+    if(!confirm('Mover o contrato '+id+' para o ARQUIVO?'+aviso+'\n\nEle sai das listas e deixa de aparecer para o operador. Nada é apagado e dá para trazer de volta.')) return;
+  }
+  _acaoContrato(id,'arquivarContrato',{arquivar:novo},{arq:novo},{arq:!novo},
+    novo?'📁 Contrato movido para o arquivo':'↩️ Contrato de volta à lista (bloqueado — libere para carregar)');
+}
+// Botões do Adm no cartão do contrato: venda sem nota e arquivo
+function _htmlAcoesContrato(id,semNF,cumprido){
+  var q="'"+String(id).replace(/\\/g,'\\\\').replace(/'/g,"\\'")+"'";
+  var est='flex:1;padding:8px 6px;border-radius:8px;font-size:11px;font-weight:700;cursor:pointer;font-family:\'Inter\',sans-serif;';
+  return '<div style="display:flex;gap:6px;margin-top:7px">'+
+    '<button onclick="alternarSemNFContrato('+q+')" style="'+est+(semNF?'border:none;background:#eceff1;color:#455a64':'border:1px solid var(--brd);background:var(--card);color:var(--ink2)')+'">'+
+      (semNF?'🚫 Venda sem nota — desfazer':'🚫 Venda sem nota')+'</button>'+
+    '<button onclick="alternarArquivoContrato('+q+')" style="'+est+(cumprido?'border:none;background:var(--g1);color:#fff':'border:1px solid var(--brd);background:var(--card);color:var(--ink2)')+'">'+
+      (cumprido?'📁 Cumprido — arquivar':'📁 Arquivar')+'</button></div>';
+}
+// Seção recolhida com os contratos arquivados (lembra se estava aberta)
+function _htmlArquivo(el,chave,qtd,conteudo){
+  if(!qtd) return '';
+  var aberto=false;
+  try{ var d=el&&el.querySelector('details[data-arq="'+chave+'"]'); aberto=!!(d&&d.open); }catch(e){}
+  return '<details data-arq="'+chave+'"'+(aberto?' open':'')+' style="margin-top:10px;border-top:1px solid var(--brd)">'+
+    '<summary style="cursor:pointer;font-weight:700;font-size:12px;color:var(--ink2);padding:11px 0">📁 Arquivo — '+qtd+' contrato'+(qtd>1?'s':'')+' encerrado'+(qtd>1?'s':'')+'</summary>'+
+    conteudo+'</details>';
+}
+
 /* ══ NFA: emitir · imprimir ════════════════════════════════════
    Sem etapa de autorização: ao finalizar o peso, a carga já fica
    disponível para o Adm emitir (pelo app ou pelo Painel).
@@ -9491,8 +9637,23 @@ function atualizarBotoesNFA(o){
   const pesoTicketKg=Math.round((parseFloat(o.cargaLiquida)||0)*1000);
   const jaKg=(typeof _kgNFAemitidos==='function')?_kgNFAemitidos(o):0;
   const temSaldo=emitida && pesoTicketKg>0 && jaKg>0 && jaKg<pesoTicketKg;
+  // Venda sem nota: some o "Emitir NFA" (desmarque para emitir) e aparece o aviso
+  const semNota=_semNF(o);
+  const infoSem=document.getElementById('tk-sem-nf-info');
+  if(infoSem){
+    infoSem.style.display=semNota?'block':'none';
+    if(semNota) infoSem.innerHTML='🚫 <b>Venda sem nota fiscal</b> — esta carga não aguarda NF'+
+      (o.sem_nf_origem==='contrato'?'<br><span style="font-size:11px">o contrato '+(o.numOrdem||'')+' está marcado como venda sem nota</span>'
+        :(o.sem_nf_por?'<br><span style="font-size:11px">marcado por '+String(o.sem_nf_por).replace(/</g,'&lt;')+'</span>':''));
+  }
+  const btnSem=document.getElementById('btn-sem-nf');
+  if(btnSem){
+    btnSem.style.display=(isAdm && !emitida)?'block':'none';
+    btnSem.textContent=!semNota?'🚫 Venda sem nota — não aguardar NF'
+      :(o.sem_nf_origem==='contrato'?'↩️ Esta carga vai ter nota':'↩️ Voltar a aguardar NF');
+  }
   if(btnNFA){
-    btnNFA.style.display=(isAdm && (!emitida || temSaldo))?'block':'none';
+    btnNFA.style.display=(isAdm && !semNota && (!emitida || temSaldo))?'block':'none';
     btnNFA.textContent=temSaldo?('📄 Emitir NF de complemento ('+(pesoTicketKg-jaKg).toLocaleString('pt-BR')+' kg)')
       :(!finalizado?'📄 Emitir NFA (informar peso)':'📄 Emitir NFA');
   }
@@ -9992,6 +10153,21 @@ function _registrarKgEmitidos(ticketId,kg){
    neste aparelho, antes do próximo sync). Backend antigo (sem nfa_sacas): se a NFA
    está marcada como emitida, considera o peso todo do ticket. */
 const NFA_TOL_KG=60;   // tolerância de 1 saca (o servidor guarda em sacas inteiras)
+/* ══ VENDA SEM NOTA ═══════════════════════════════════════════════════
+   Carga finalizada fica "⏳ Aguardando NFA" até a nota sair. Venda que não
+   vai ter nota ficava nessa fila para sempre, misturada com as que faltam de
+   verdade. A marca vem do servidor (o.sem_nf): pode estar no CONTRATO, e aí
+   vale para todas as cargas dele, ou só no TICKET. Nota emitida vale mais
+   que a marca. */
+function _semNF(o){ return !!(o && o.sem_nf && !o.nfa_emitida); }
+function _contratoSemNF(numOrdem){
+  var a=(contratosNFA||[]).find(function(x){ return _mesmoContrato(x.id,numOrdem); });
+  if(a && a.sem_nf!==undefined) return !!a.sem_nf;
+  var b=(contratosCloud||[]).find(function(x){ return _mesmoContrato(x.n,numOrdem); });
+  return !!(b && b.semNF);
+}
+// Contrato guardado no arquivo (encerrado). Vale para os dois formatos de lista.
+function _ehArquivado(c){ return !!(c && (c.arq || c.arquivado || c.status==='Arquivado')); }
 // Mesma conta a partir do ID do ticket (usada na prévia da NFA)
 function _kgNFAticket(ticketId){
   const o=(cloud||[]).find(x=>x.id===ticketId);

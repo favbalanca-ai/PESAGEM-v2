@@ -44,9 +44,9 @@ function atualizarPainel(){
 
   var finalizadas = pes.filter(function(o){ return (o.status||"").indexOf("Finalizado") >= 0; });
   var emProcesso  = pes.filter(function(o){ return (o.status||"").indexOf("Finalizado") < 0; }); // aguardando pesar
-  var aguardando  = finalizadas.filter(function(o){ return !o.nfa_emitida; });                    // disponível p/ emitir
+  var aguardando  = finalizadas.filter(function(o){ return !o.nfa_emitida && !o.sem_nf; });       // disponível p/ emitir (venda sem nota não entra na fila)
   var emitidas    = pes.filter(function(o){ return o.nfa_emitida; });
-  var contrAtivos = contr.filter(function(c){ return c.status !== "Inativo" && c.status !== "Encerrado" && c.status !== "Nao"; });
+  var contrAtivos = contr.filter(function(c){ return c.status !== "Inativo" && c.status !== "Encerrado" && c.status !== "Nao" && c.status !== "Arquivado"; });
 
   var cargasHoje   = finalizadas.filter(function(o){ return o.dataEntrada === hoje; });
   var cargaHojeT   = cargasHoje.reduce(function(t,o){ return t + n(o.cargaLiquida); }, 0);
