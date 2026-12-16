@@ -57,6 +57,13 @@ var EMITENTES = {
    A sessão devolvida é assinada (HMAC) e tem validade: o app guarda e manda em
    vez da chave fixa. Ninguém consegue forjar uma sem o segredo. */
 var SESSAO_DIAS = 30;
+/* Versão deste servidor, devolvida no ping e ao abrir a URL do script.
+   Colar o código novo e SALVAR não troca o que o app usa: a implantação
+   continua servindo a versão antiga até alguém fazer Implantar → Gerenciar
+   implantações → ✏️ → "Nova versão". Sem um número, isso só aparecia como
+   "o botão novo não funciona". Agora o app compara e avisa. Suba este número
+   sempre que o app passar a depender de algo novo daqui. */
+var VERSAO_SERVIDOR = 206;
 /* A chave fixa (TOKEN_SECRET) NÃO abre mais a planilha. Ela ficou meses
    publicada no sw.js do GitHub Pages — qualquer pessoa que abrisse o arquivo
    tinha a URL e a chave, e com as duas lia e escrevia na planilha. Só sessão
@@ -141,7 +148,7 @@ function agora(){return Utilities.formatDate(new Date(),Session.getScriptTimeZon
    CNPJ, preços) e os dados da nota para quem abrisse a URL com ?action= —
    sem senha nenhuma. Nada no app nem na extensão usava isso. */
 function doGet(e){
-  var result={ok:true,msg:"FAV v2 ativo!",ts:agora()};
+  var result={ok:true,msg:"FAV v2 ativo!",versao:VERSAO_SERVIDOR,ts:agora()};
   return ContentService.createTextOutput(JSON.stringify(result)).setMimeType(ContentService.MimeType.JSON);
 }
 
@@ -165,7 +172,7 @@ function doPost(e){
     if(d.acao==="login") return resposta(loginUsuario(d.usuario,d.senha));
     // Ping: só diz que o servidor respondeu. Liberado para o Diagnóstico
     // funcionar na tela de login, antes de existir sessão.
-    if(d.acao==="ping")  return resposta({ok:true,msg:"online",ts:agora()});
+    if(d.acao==="ping")  return resposta({ok:true,msg:"online",versao:VERSAO_SERVIDOR,ts:agora()});
 
     // Rotas autenticadas
     if(!_autorizado(d))return resposta({ok:false,erro:"Sessão inválida ou expirada — entre de novo no app"});
@@ -363,6 +370,17 @@ function _marcaObsContrato(aba,row,marca,por){
    Arquivar também BLOQUEIA o contrato para carregamento: contrato guardado
    não pode aparecer para o operador escolher na balança. Ao desarquivar ele
    volta bloqueado; liberar de novo é uma decisão à parte. */
+/* Se a coluna Status virou lista suspensa na planilha (Ativo/Inativo), o
+   Sheets recusa "Arquivado" e a gravação inteira falhava. Tira a regra só
+   daquela célula e grava. */
+function _gravarStatusContrato(aba,row,valor){
+  var cel=aba.getRange(row,COL.STATUS);
+  try{ cel.setValue(valor); }
+  catch(e){
+    try{ cel.clearDataValidations(); }catch(e2){}
+    cel.setValue(valor);
+  }
+}
 function arquivarContrato(id,arquivar,por){
   try{
     var aba=SpreadsheetApp.openById(PLANILHA_ID).getSheetByName(ABA_CONTRATOS);
@@ -371,7 +389,7 @@ function arquivarContrato(id,arquivar,por){
     var arq=b(arquivar);
     var atual=s(aba.getRange(row,COL.STATUS).getValue());
     if(arq && (atual==="Inativo"||atual==="Nao")) return{ok:false,erro:"Contrato excluído não vai para o arquivo"};
-    aba.getRange(row,COL.STATUS).setValue(arq?"Arquivado":"Ativo");
+    _gravarStatusContrato(aba,row,arq?"Arquivado":"Ativo");
     if(arq){ _garantirColunaLiberado(aba); aba.getRange(row,COL.LIBERADO).setValue("Nao"); }
     _marcaObsContrato(aba,row,arq?"arq|desarq":"desarq|arq",por);
     return{ok:true,id:s(id),arquivado:arq};

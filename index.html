@@ -1615,7 +1615,7 @@ const SHEETS_URL = "https://script.google.com/macros/s/AKfycbwphW8C1gHcsb1YKPAGm
    o que viaja nelas é que deixou de ser um segredo compartilhado. */
 let TOKEN = '';
 const SESS_KEY = 'psess-v2';
-const APP_VER    = "v205"; // versão exibida no Diagnóstico (acompanha o cache do SW)
+const APP_VER    = "v206"; // versão exibida no Diagnóstico (acompanha o cache do SW)
 const SYNC_TAG   = "fav-sync-pendentes";
 
 /* ══ INDEXEDDB — fila compartilhada com o Service Worker ══════ */
@@ -3258,6 +3258,7 @@ function popContratosHist(){
   sel.innerHTML=opts;
 }
 function irOrdens(){showPg('pg-oc','📄 Contratos NFA');loadContratosNFADaPlanilha();
+  _checarServidor().then(function(){ if(_servidorAntigo()){ try{ rContratosNFA(); }catch(e){} } });
   // Pré-preenche a origem conforme o emitente, se ainda estiver vazia
   var oMun=document.getElementById('nc-origem-mun');
   if(oMun && !oMun.value.trim()) preencherOrigemEmitente();
@@ -4269,7 +4270,7 @@ function rContratosNFA(){
       '</div>';
   }).join('');
   if(!ativos) ativos='<div style="text-align:center;color:var(--ink3);padding:14px">Nenhum contrato em andamento.</div>';
-  el.innerHTML=ativos+_htmlArquivo(el,'nc',nArq,arquivados);
+  el.innerHTML=(adm?_htmlAvisoServidorAntigo():'')+ativos+_htmlArquivo(el,'nc',nArq,arquivados);
 }
 
 /* ══ EDIÇÃO COMPLETA DE CONTRATO (Admin) ═══════════════════════ */
@@ -6522,7 +6523,12 @@ async function pingBackend(){
       // resolve o problema; "resposta inválida" só dizia que algo deu errado.
       return {ok:false, ms:ms, msg:_explicarRespostaBackend(txt,r.status), bruto:String(txt||'').substring(0,300)};
     }
-    if(j.ok) return {ok:true,msg:'Servidor OK',ms:ms};
+    if(j.ok){
+      _srvVersao=Number(j.versao)||0;
+      if(_servidorAntigo()) return {ok:true,ms:ms,antigo:true,
+        msg:'Servidor respondeu, mas está numa versão ANTIGA'+(_srvVersao?' ('+_srvVersao+')':'')+' — o app precisa da '+SERVIDOR_MIN+'. Cole o Code.gs novo e publique: Implantar → Gerenciar implantações → ✏️ → Versão: Nova versão → Implantar'};
+      return {ok:true,msg:'Servidor OK · versão '+_srvVersao,ms:ms};
+    }
     if(j.erro==='Token invalido') return {ok:false,msg:'Token inválido (confira TOKEN_SECRET no Apps Script)',ms:ms};
     // Sem motivo nenhum: o script quebrou antes de conseguir explicar. Quase
     // sempre é autorização pendente — escopo novo no Apps Script derruba tudo.
@@ -6585,8 +6591,10 @@ async function testarBackend(){
   const r=await pingBackend();
   const ses=r.ok?await _checarSessaoServidor():null;
   if(el){
-    el.style.background = r.ok ? 'var(--g3)' : 'var(--r2)';
-    el.innerHTML = (r.ok
+    el.style.background = r.antigo ? '#fff3cd' : (r.ok ? 'var(--g3)' : 'var(--r2)');
+    el.innerHTML = (r.antigo
+      ? '<b style="color:#6b4e00">⚠️ '+r.msg+'</b>'
+      : r.ok
       ? '<b style="color:var(--g1)">✅ '+r.msg+'</b>'
       : '<b style="color:var(--r1)">❌ '+r.msg+'</b>')
       + (r.ms!=null?' <span style="color:var(--ink3)">· '+r.ms+' ms</span>':'')
@@ -6601,7 +6609,7 @@ async function testarBackend(){
             : '<div style="margin-top:6px;font-size:11px;color:var(--r1);font-weight:600">❌ O servidor respondeu, mas recusou esta sessão: '+String(ses.erro).replace(/</g,'&lt;')+'<br>Saia e entre de novo no app.</div>'))
         : '');
   }
-  addLog((r.ok?'✅ Ping servidor OK':'❌ Ping servidor: '+r.msg)+(r.ms!=null?' ('+r.ms+'ms)':''), r.ok?'ok':'erro');
+  addLog((r.antigo?'⚠️ Ping servidor: '+r.msg:(r.ok?'✅ Ping '+r.msg:'❌ Ping servidor: '+r.msg))+(r.ms!=null?' ('+r.ms+'ms)':''), r.antigo?'warn':(r.ok?'ok':'erro'));
   registrarPing(r);
   renderPingHist();
 }
@@ -9530,9 +9538,45 @@ function alternarSemNF(){
       if(_sessaoRecusada(j)) return;
       if(j&&j.ok){ toast(valor==='Sim'?'🚫 Marcada como venda sem nota':'↩️ Voltou a aguardar NF');
         try{ addLog((valor==='Sim'?'🚫 Venda sem nota: ':'↩️ Volta a aguardar NF: ')+(o.placa||o.id),'ok'); }catch(e){} }
-      else { aplicar(antes); toast('❌ '+((j&&j.erro)||'ação não encontrada — publique a versão nova do backend')); }
+      else { aplicar(antes);
+        try{ addLog('❌ ticketSemNF ('+(o.placa||o.id)+') não gravou: '+((j&&j.erro)||'sem motivo'),'erro'); }catch(e){}
+        _explicarFalhaServidor(j,'A marca de venda sem nota'); }
     })
     .catch(()=>{ aplicar(antes); toast('❌ Erro de conexão'); });
+}
+
+/* ══ O SERVIDOR ESTÁ NA VERSÃO QUE ESTE APP PRECISA? ═══════════════════
+   O app se atualiza sozinho (GitHub Pages); o servidor não — alguém tem de
+   colar o Code.gs e publicar como "Nova versão". Quando isso fica para trás,
+   o botão novo manda o pedido, o servidor antigo responde "ação desconhecida"
+   e a tela desfaz o que tinha mostrado: para quem usa, "apertei e não foi".
+   O servidor agora diz a versão no ping; aqui se compara. */
+const SERVIDOR_MIN = 206;
+let _srvVersao = null;          // null = ainda não perguntou · 0 = servidor sem número (antigo)
+function _servidorAntigo(){ return _srvVersao!==null && _srvVersao<SERVIDOR_MIN; }
+const _PASSOS_PUBLICAR='1. Abra o Apps Script da planilha.\n2. Cole o Code.gs novo por cima do atual e salve.\n3. Implantar → Gerenciar implantações.\n4. Clique no lápis (✏️).\n5. Em "Versão", escolha "Nova versão".\n6. Implantar.\n\nSó salvar o código não basta: sem "Nova versão" o app continua falando com o código antigo.';
+function _checarServidor(){
+  if(!SHEETS_URL||!navigator.onLine) return Promise.resolve();
+  return fetch(SHEETS_URL,{method:'POST',headers:{'Content-Type':'text/plain'},body:JSON.stringify({acao:'ping',token:TOKEN})})
+    .then(function(r){return r.json();})
+    .then(function(j){ if(j&&j.ok){ _srvVersao=Number(j.versao)||0;
+      if(_servidorAntigo()){ try{ addLog('⚠️ Servidor na versão '+(_srvVersao||'antiga (sem número)')+' — o app precisa da '+SERVIDOR_MIN+'. Publique o Code.gs novo como "Nova versão".','warn'); }catch(e){} } } })
+    .catch(function(){});
+}
+/* Falha ao gravar: diz o motivo numa caixa que fica na tela até ser fechada.
+   O aviso rápido (toast) sumia em 3 segundos, antes de dar para ler. */
+function _explicarFalhaServidor(j,oque){
+  var erro=String((j&&j.erro)||'');
+  if(!erro || /desconhecida/i.test(erro)){
+    _srvVersao=_srvVersao||0;
+    alert(oque+' NÃO foi gravado.\n\nO servidor (Apps Script) está numa versão antiga e ainda não conhece esta função.\n\nComo resolver:\n'+_PASSOS_PUBLICAR);
+  } else alert(oque+' NÃO foi gravado.\n\nO servidor respondeu:\n'+erro);
+}
+function _htmlAvisoServidorAntigo(){
+  if(!_servidorAntigo()) return '';
+  return '<div style="background:#fff3cd;border:1.5px solid #e0b100;color:#6b4e00;border-radius:10px;padding:10px 12px;margin-bottom:10px;font-size:12px;line-height:1.45">'+
+    '<b>⚠️ O servidor está numa versão antiga'+(_srvVersao?' ('+_srvVersao+')':'')+'.</b> Arquivar e Venda sem nota não vão gravar até o Code.gs novo ser publicado.'+
+    '<div style="margin-top:5px;white-space:pre-line;font-size:11px">'+_PASSOS_PUBLICAR.replace(/</g,'&lt;')+'</div></div>';
 }
 
 /* ══ CONTRATO: venda sem nota · arquivo ════════════════════════════════
@@ -9546,10 +9590,12 @@ function _estadoContrato(id){
 function _marcarContrato(id,campos){
   (contratosNFA||[]).forEach(function(c){ if(String(c.id)!==String(id)) return;
     if(campos.semNF!==undefined) c.sem_nf=campos.semNF;
-    if(campos.arq!==undefined){ c.arquivado=campos.arq; c.status=campos.arq?'Arquivado':'Ativo'; if(campos.arq) c.liberado=false; } });
+    if(campos.arq!==undefined){ c.arquivado=campos.arq; c.status=campos.arq?'Arquivado':'Ativo'; if(campos.arq) c.liberado=false; }
+    if(campos.lib!==undefined) c.liberado=campos.lib; });
   (contratosCloud||[]).forEach(function(o){ if(String(o.n)!==String(id)) return;
     if(campos.semNF!==undefined) o.semNF=campos.semNF;
-    if(campos.arq!==undefined){ o.arq=campos.arq; if(campos.arq) o.lib=false; } });
+    if(campos.arq!==undefined){ o.arq=campos.arq; if(campos.arq) o.lib=false; }
+    if(campos.lib!==undefined) o.lib=campos.lib; });
   // as cargas do contrato acompanham a marca, menos as que têm marca própria
   if(campos.semNF!==undefined) (cloud||[]).forEach(function(t){
     if(!_mesmoContrato(t.numOrdem,id) || t.sem_nf_ticket==='Sim' || t.sem_nf_ticket==='Nao') return;
@@ -9569,7 +9615,10 @@ function _acaoContrato(id,acao,corpo,campos,desfazer,okMsg){
     .then(function(j){
       if(_sessaoRecusada(j)) return;
       if(j&&j.ok){ toast(okMsg); try{ addLog(okMsg+' — '+id,'ok'); }catch(e){} }
-      else { _marcarContrato(id,desfazer); toast('❌ '+((j&&j.erro)||'ação não encontrada — publique a versão nova do backend')); }
+      else { _marcarContrato(id,desfazer);
+        try{ addLog('❌ '+acao+' ('+id+') não gravou: '+((j&&j.erro)||'sem motivo'),'erro'); }catch(e){}
+        _explicarFalhaServidor(j,'O contrato '+id);
+        try{ rContratosNFA(); }catch(e){} }
     })
     .catch(function(){ _marcarContrato(id,desfazer); toast('❌ Erro de conexão'); });
 }
@@ -9590,7 +9639,12 @@ function alternarArquivoContrato(id){
     if(v && v.saldoKg>0) aviso+='\n⚠️ Ainda faltam '+v.fmt(v.saldoKg)+' para completar o contrato.';
     if(!confirm('Mover o contrato '+id+' para o ARQUIVO?'+aviso+'\n\nEle sai das listas e deixa de aparecer para o operador. Nada é apagado e dá para trazer de volta.')) return;
   }
-  _acaoContrato(id,'arquivarContrato',{arquivar:novo},{arq:novo},{arq:!novo},
+  /* Arquivar bloqueia o contrato. Se o servidor recusar, a tela tem de voltar
+     ao que era — inclusive "liberado"; sem isso o contrato reaparecia como
+     bloqueado, quando no servidor nada tinha mudado. */
+  var desfazer={arq:!novo};
+  if(novo) desfazer.lib=_estaLiberado(id);
+  _acaoContrato(id,'arquivarContrato',{arquivar:novo},{arq:novo},desfazer,
     novo?'📁 Contrato movido para o arquivo':'↩️ Contrato de volta à lista (bloqueado — libere para carregar)');
 }
 // Botões do Adm no cartão do contrato: venda sem nota e arquivo
